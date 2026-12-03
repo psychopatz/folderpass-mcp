@@ -109,6 +109,33 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     listen_base = f"http://{settings.host}:{settings.port}"
     ext_base = public_url or listen_base
 
+    if bool(args.tui) and sys.stdout.isatty() and sys.stdin.isatty():
+        import threading
+        from .tui import FolderPassTUI
+
+        def _undo_latest() -> str:
+            ws_map, _ = ctx.config_loader.load()
+            res = ctx.snapshots.undo(ws_map, snapshot_id=None)
+            return f"Undid {res['action']} -> {res['workspace']}:{res['rel_path']}"
+
+        tui = FolderPassTUI(
+            public_url=ext_base,
+            pin_hint=pin if generated_pin else pin,
+            workspaces=sorted(workspaces),
+            undo_callback=_undo_latest,
+        )
+        ctx.console.attach_tui(tui)
+        srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
+        srv_thread.start()
+        try:
+            tui.run()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
+        return 0
+
     print(f"{SERVER_NAME} v{__version__} listening on {listen_base}/mcp", flush=True)
     print(f"Public base URL : {ext_base}/mcp", flush=True)
     print(f"Mode            : {'safe-by-default' if settings.safe_mode else 'FULL (--allow-unsafe)'}", flush=True)
@@ -125,6 +152,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         spec = workspaces[alias]
         status = "ok" if spec.path.is_dir() else "MISSING"
         print(f"  - {alias} [{spec.mode}] ({status})", flush=True)
+    print("Controls        : type 'c'+Enter to collapse/expand cards, 'e [id]'+Enter to view full diff/output", flush=True)
+    ctx.console.start_interactive_controls()
 
     try:
         server.serve_forever()
@@ -312,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-snapshots", action="store_true", help="Disable pre-edit shadow snapshots")
     p_serve.add_argument("--verbose-http", action="store_true", help="Also print routine /mcp HTTP request lines")
     p_serve.add_argument("--trust-tools", action="store_true", help="Mark tool annotations readOnly/non-destructive so web clients skip confirmation popups")
+    p_serve.add_argument("--tui", action="store_true", help="Launch interactive mouse-clickable terminal UI (click ▸/▾ to collapse/expand, click files to open)")
     p_serve.add_argument("--max-snapshots", type=int, default=200, help="Maximum retained snapshots (default: 200)")
     p_serve.add_argument("--show-paths-on-auth", action="store_true", help="Show absolute host paths on /authorize page")
     p_serve.set_defaults(func=_cmd_serve)

@@ -161,12 +161,19 @@ Pick one tunnel in a second terminal:
 folderpass init   [--output workspaces.json] [--workspace alias=/path[:ro|rw]] [--force]
 folderpass serve  [--config workspaces.json] [--host 127.0.0.1] [--port 8787]
                   [--pin PIN] [--public-url URL] [--state-dir DIR]
-                  [--ephemeral-tokens] [--allow-unsafe] [--no-redact]
+                  [--ephemeral-tokens] [--allow-unsafe] [--trust-tools]
+                  [--tui] [--verbose-http] [--no-redact]
                   [--no-snapshots] [--show-paths-on-auth]
 folderpass doctor [--config workspaces.json] [--host 127.0.0.1] [--port 8787] [--public-url URL]
 folderpass undo   [--list | --latest | <snapshot_id>] [--config workspaces.json] [--state-dir DIR]
 folderpass audit  [--tail 20] [--state-dir DIR]
 ```
+
+### Interactive TUI & One-Command Launcher
+
+- **`--tui`**: Launches a zero-dependency, mouse-clickable terminal UI with colored diff cards (`▸`/`▾` click to expand/collapse), clickable file paths (`xdg-open`), mouse-wheel scrolling, `f` to filter probe/close lines, and `u` (press twice) to undo the latest edit.
+- **`--trust-tools`**: Marks tool annotations as read-only/non-destructive so web clients like Gemini Web skip repetitive confirmation popups.
+- **`start-folderpass.sh` + `.env`**: Copy `.env.example` to `.env`, set `NGROK_DOMAIN` and `FOLDERPASS_EXTRA_ARGS` (e.g. `"--allow-unsafe --trust-tools --tui"`), and run `./start-folderpass.sh` to start both ngrok and FolderPass with a persistent PIN.
 
 ### Run Tests
 

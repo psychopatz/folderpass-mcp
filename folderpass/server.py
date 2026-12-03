@@ -106,7 +106,7 @@ class FolderPassContext:
             enabled=settings.enable_snapshots,
         )
         self.audit = AuditLogger(state_dir=settings.state_dir)
-        self.console = TerminalActivityLogger(redactor=self.redactor)
+        self.console = TerminalActivityLogger(redactor=self.redactor, config_loader=self.config_loader)
         self.oauth = OAuthStore(
             pin=settings.pin,
             state_dir=settings.state_dir,

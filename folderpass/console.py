@@ -1,7 +1,11 @@
-"""Gemini CLI-style, thread-safe, bounded terminal activity logger for FolderPass MCP."""
+"""Gemini CLI-style, thread-safe, bounded terminal activity logger for FolderPass MCP.
+
+Purely visual terminal output — never modifies MCP payloads or LLM tool results.
+"""
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 import difflib
 import os
@@ -10,17 +14,20 @@ import shutil
 import sys
 import threading
 from typing import Any
+from urllib.parse import quote
 
+from .config import WorkspaceConfigLoader
 from .redactor import SecretRedactor
+from .tui import FolderPassTUI, TuiEvent
 
 _MAX_EDIT_LINES = 12
 _MAX_WRITE_LINES = 10
 _MAX_CMD_OUT_LINES = 6
+_HISTORY_LIMIT = 50
 
 # ANSI 256-color / bright palette (crisp on dark & semi-transparent terminals)
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
-_DIM = "\033[2m"
 _GRAY = "\033[38;5;244m"
 _BORDER = "\033[38;5;240m"
 _CYAN = "\033[38;5;81m"
@@ -30,9 +37,58 @@ _YELLOW = "\033[38;5;221m"
 _MAGENTA = "\033[38;5;177m"
 _RED = "\033[38;5;203m"
 
-# Subtle diff background tints (like Gemini CLI / Claude Code)
-_BG_DEL = "\033[48;5;52m\033[38;5;217m"
-_BG_ADD = "\033[48;5;22m\033[38;5;157m"
+# Subtle truecolor diff background tints (calm VS Code / Antigravity style)
+_BG_DEL = "\033[48;2;56;24;28m"
+_BG_ADD = "\033[48;2;20;44;28m"
+_FG_DEL = "\033[38;5;217m"
+_FG_ADD = "\033[38;5;157m"
+
+# Vibrant Tokyo-Night-inspired syntax palette (fast single-pass regex highlighter)
+_SYN_COMMENT = "\033[3;38;5;245m"
+_SYN_STRING = "\033[38;5;114m"
+_SYN_KEYWORD = "\033[38;5;176m"
+_SYN_CONST = "\033[38;5;209m"
+_SYN_NUMBER = "\033[38;5;215m"
+_SYN_FUNC = "\033[38;5;111m"
+
+_TOKEN_RE = re.compile(
+    r"(?P<comment>(?:--|//|#).*$)"
+    r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"|(?P<keyword>\b(?:local|function|if|then|else|elseif|end|for|in|do|while|repeat|until|return|break|and|or|not|"
+    r"def|class|import|from|as|try|except|finally|with|raise|yield|lambda|pass|continue|"
+    r"const|let|var|async|await|export|default|switch|case|new|typeof|"
+    r"public|private|protected|static|final|void|boolean|int|long|float|double|String|"
+    r"fn|pub|struct|enum|impl|trait|match|mut|use|mod)\b)"
+    r"|(?P<const>\b(?:true|false|nil|null|None|True|False|self|this|super|undefined)\b)"
+    r"|(?P<number>\b\d+(?:\.\d+)?\b)"
+    r"|(?P<func>\b[A-Za-z_][A-Za-z0-9_]*(?=\s*\())"
+)
+
+
+def _highlight_code(line: str, *, color: bool, bg: str = "", default_fg: str = "") -> str:
+    """Fast single-pass syntax highlighter preserving optional diff background."""
+    if not color:
+        return line
+    base = bg + default_fg
+
+    def _repl(m: re.Match[str]) -> str:
+        kind = m.lastgroup
+        tok = m.group(0)
+        if kind == "comment":
+            return f"{bg}{_SYN_COMMENT}{tok}{_RESET}{base}"
+        if kind == "string":
+            return f"{bg}{_SYN_STRING}{tok}{_RESET}{base}"
+        if kind == "keyword":
+            return f"{bg}{_SYN_KEYWORD}{tok}{_RESET}{base}"
+        if kind == "const":
+            return f"{bg}{_SYN_CONST}{tok}{_RESET}{base}"
+        if kind == "number":
+            return f"{bg}{_SYN_NUMBER}{tok}{_RESET}{base}"
+        if kind == "func":
+            return f"{bg}{_SYN_FUNC}{tok}{_RESET}{base}"
+        return tok
+
+    return f"{base}{_TOKEN_RE.sub(_repl, line)}{_RESET}"
 
 
 def _use_color() -> bool:
@@ -88,10 +144,53 @@ def _parse_exec_output(result_text: str) -> tuple[int | None, list[str]]:
 class TerminalActivityLogger:
     """Formats concise, color-themed, redacted, thread-safe activity for stdout."""
 
-    def __init__(self, redactor: SecretRedactor) -> None:
+    def __init__(
+        self,
+        redactor: SecretRedactor,
+        config_loader: WorkspaceConfigLoader | None = None,
+    ) -> None:
         self._redactor = redactor
+        self._config_loader = config_loader
         self._lock = threading.Lock()
         self._color = _use_color()
+        self._compact = False
+        self._seq = 0
+        self._history: deque[tuple[int, str, str]] = deque(maxlen=_HISTORY_LIMIT)
+        self._tui: FolderPassTUI | None = None
+
+    def attach_tui(self, tui: FolderPassTUI) -> None:
+        self._tui = tui
+
+    def _resolve_abs_path(self, ws: str, rel: str) -> str:
+        if not self._config_loader or not ws:
+            return ""
+        try:
+            workspaces, _ = self._config_loader.load()
+            spec = workspaces.get(ws)
+            if not spec:
+                return ""
+            target = (spec.path / rel).resolve(strict=False) if rel else spec.path.resolve(strict=False)
+            return str(target)
+        except Exception:
+            return ""
+
+    def _link(self, url: str, text: str) -> str:
+        if not self._color or not url:
+            return text
+        return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+
+    def _resolve_file_url(self, ws: str, rel: str) -> str:
+        if not self._config_loader or not ws:
+            return ""
+        try:
+            workspaces, _ = self._config_loader.load()
+            spec = workspaces.get(ws)
+            if not spec:
+                return ""
+            target = (spec.path / rel).resolve(strict=False) if rel else spec.path.resolve(strict=False)
+            return "file://" + quote(str(target), safe="/:")
+        except Exception:
+            return ""
 
     def _c(self, code: str, text: str) -> str:
         if not self._color:
@@ -111,25 +210,38 @@ class TerminalActivityLogger:
         if "/" not in full:
             return self._c(_BOLD, _truncate(full, max_len))
 
-        dir_part, base = full.rsplit("/", 1)
-        # Keep workspace prefix + filename visible when path is very long
-        if len(full) > max_len and ws and len(base) + len(ws) + 5 < max_len:
-            budget = max_len - len(ws) - len(base) - 4
-            tail_dir = dir_part[len(ws) :].lstrip("/")
-            if budget > 4 and len(tail_dir) > budget:
-                dir_part = f"{ws}/…/{tail_dir[-(budget - 2):].lstrip('/')}"
-            elif budget <= 4:
-                dir_part = f"{ws}/…"
-        else:
-            dir_part = _truncate(dir_part, max(10, max_len - len(base) - 1))
+        parts = full.split("/")
+        base = parts[-1]
+        dirs = parts[:-1]
 
-        return self._c(_GRAY, dir_part + "/") + self._c(_BOLD, _truncate(base, max_len))
+        # Shorten by whole directory segments so folder names are never chopped in half
+        if len(full) <= max_len:
+            dir_str = "/".join(dirs)
+        else:
+            prefix = dirs[0]
+            tail: list[str] = []
+            used = len(prefix) + len(base) + 4  # "<prefix>/…/<base>"
+            for seg in reversed(dirs[1:]):
+                if used + len(seg) + 1 <= max_len:
+                    tail.append(seg)
+                    used += len(seg) + 1
+                else:
+                    break
+            tail.reverse()
+            if tail:
+                dir_str = f"{prefix}/…/{'/'.join(tail)}"
+            else:
+                dir_str = f"{prefix}/…"
+
+        file_url = self._resolve_file_url(ws, rel)
+        styled = self._c(_GRAY, dir_str + "/") + self._c(_BOLD, _truncate(base, max_len))
+        return self._link(file_url, styled)
 
     def _card(self, header: str, body_lines: list[str], width: int) -> str:
+        if self._compact or not body_lines:
+            return header + "\n"
         top = self._c(_BORDER, "╭─ ") + header
         bottom = self._c(_BORDER, "╰" + "─" * min(width - 2, 72))
-        if not body_lines:
-            return top + "\n" + bottom + "\n"
         mid = "\n".join(self._c(_BORDER, "│ ") + ln for ln in body_lines)
         return f"{top}\n{mid}\n{bottom}\n"
 
@@ -137,6 +249,8 @@ class TerminalActivityLogger:
         ts = self._c(_GRAY, datetime.now().strftime("%H:%M:%S"))
         if clean_path == "/mcp" and method == "GET" and status == "405":
             return f"{ts} {self._c(_GRAY, '· Probe ')} {self._c(_GRAY, 'GET /mcp -> 405 (SSE ok)')}\n"
+        if clean_path == "/mcp" and method == "DELETE" and status in ("200", "401"):
+            return f"{ts} {self._c(_GRAY, '· Close ')} {self._c(_GRAY, 'DELETE /mcp (session end)')}\n"
         if clean_path == "/mcp" and method == "POST" and status == "202":
             return f"{ts} {self._c(_GRAY, '· Event ')} {self._c(_GRAY, 'POST /mcp -> 202 (ack)')}\n"
         if clean_path.startswith(("/oauth", "/authorize", "/token", "/register", "/.well-known")):
@@ -147,6 +261,22 @@ class TerminalActivityLogger:
 
     def log_http(self, method: str, clean_path: str, status: str) -> None:
         try:
+            if self._tui is not None:
+                ts = datetime.now().strftime("%H:%M:%S")
+                if clean_path == "/mcp" and method == "GET" and status == "405":
+                    ev = TuiEvent(0, ts, "Probe ", _GRAY, "GET /mcp -> 405 (SSE ok)")
+                elif clean_path == "/mcp" and method == "DELETE" and status in ("200", "401"):
+                    ev = TuiEvent(0, ts, "Close ", _GRAY, "DELETE /mcp (session end)")
+                elif clean_path == "/mcp" and method == "POST" and status == "202":
+                    ev = TuiEvent(0, ts, "Event ", _GRAY, "POST /mcp -> 202 (ack)")
+                elif clean_path.startswith(("/oauth", "/authorize", "/token", "/register", "/.well-known")):
+                    col = _GREEN if status.startswith("2") else _YELLOW
+                    ev = TuiEvent(0, ts, "Auth  ", col, f"{method} {clean_path} -> {status}")
+                else:
+                    col = _RED if status.startswith(("4", "5")) else _GRAY
+                    ev = TuiEvent(0, ts, "HTTP  ", col, f"{method} {clean_path} -> {status}")
+                self._tui.push_event(ev)
+                return
             rendered = self.format_http(method, clean_path, status)
             with self._lock:
                 sys.stdout.write(rendered)
@@ -154,31 +284,37 @@ class TerminalActivityLogger:
         except Exception:
             pass
 
-    def format_tool_call(
+    def _build_tool_view(
         self,
+        event_id: int,
         tool_name: str,
         args: dict[str, Any] | None,
         result_text: str,
         is_error: bool,
         duration_ms: float,
+        *,
+        full: bool = False,
     ) -> str:
         a = args if isinstance(args, dict) else {}
         width = _term_width()
         inner_w = max(40, width - 6)
         ts = self._c(_GRAY, datetime.now().strftime("%H:%M:%S"))
+        eid = self._c(_GRAY, f"#{event_id}")
         dur = self._c(_GRAY, f"{int(round(duration_ms))}ms")
-        path_lbl = self._format_path(a, max_len=max(24, width - 34))
+        path_lbl = self._format_path(a, max_len=max(24, width - 38))
 
         if is_error:
-            first_err = _truncate(self._redact((result_text or "error").splitlines()[0]), inner_w)
-            hdr = f"{ts} {self._c(_RED + _BOLD, '✗ Error ')} {tool_name} {path_lbl}  {dur}"
-            return self._card(hdr, [self._c(_RED, first_err)], width)
+            err_lines = (result_text or "error").splitlines()
+            shown = err_lines if full else err_lines[:2]
+            body = [self._c(_RED, _truncate(self._redact(ln), inner_w)) for ln in shown]
+            hdr = f"{ts} {eid} {self._c(_RED + _BOLD, '✗ Error ')} {tool_name} {path_lbl}  {dur}"
+            return self._card(hdr, body, width)
 
         if tool_name == "list_workspaces":
-            return f"{ts} {self._c(_CYAN, '● List  ')} {self._c(_BOLD, 'workspaces')}  {dur}\n"
+            return f"{ts} {eid} {self._c(_CYAN, '● List  ')} {self._c(_BOLD, 'workspaces')}  {dur}\n"
 
         if tool_name == "list_files":
-            return f"{ts} {self._c(_CYAN, '● List  ')} {path_lbl or '/'}  {dur}\n"
+            return f"{ts} {eid} {self._c(_CYAN, '● List  ')} {path_lbl or '/'}  {dur}\n"
 
         if tool_name == "read_file":
             start = a.get("start_line")
@@ -186,44 +322,45 @@ class TerminalActivityLogger:
             span = ""
             if start is not None or end is not None:
                 span = self._c(_GRAY, f" (L{start or 1}-{end or 'end'})")
-            return f"{ts} {self._c(_BLUE, '● Read  ')} {path_lbl}{span}  {dur}\n"
+            return f"{ts} {eid} {self._c(_BLUE, '● Read  ')} {path_lbl}{span}  {dur}\n"
 
         if tool_name == "search_text":
             query = _truncate(self._redact(str(a.get("query") or "")), 48)
             q_lbl = self._c(_YELLOW, f'"{query}"')
-            return f"{ts} {self._c(_CYAN, '● Search')} {path_lbl}  {q_lbl}  {dur}\n"
+            return f"{ts} {eid} {self._c(_CYAN, '● Search')} {path_lbl}  {q_lbl}  {dur}\n"
 
         if tool_name == "list_snapshots":
-            return f"{ts} {self._c(_CYAN, '● Snaps ')} list snapshots  {dur}\n"
+            return f"{ts} {eid} {self._c(_CYAN, '● Snaps ')} list snapshots  {dur}\n"
 
         if tool_name == "create_directory":
-            return f"{ts} {self._c(_GREEN, '● Mkdir ')} {path_lbl}  {dur}\n"
+            return f"{ts} {eid} {self._c(_GREEN, '● Mkdir ')} {path_lbl}  {dur}\n"
 
         if tool_name == "move_or_rename":
             dst = str(a.get("destination_path") or "").strip().lstrip("/")
-            return f"{ts} {self._c(_YELLOW, '● Move  ')} {path_lbl} → {self._c(_BOLD, _truncate(dst, 40))}  {dur}\n"
+            return f"{ts} {eid} {self._c(_YELLOW, '● Move  ')} {path_lbl} → {self._c(_BOLD, _truncate(dst, 40))}  {dur}\n"
 
         if tool_name == "write_binary_file":
-            return f"{ts} {self._c(_GREEN, '● Write ')} {path_lbl} {self._c(_GRAY, '(binary)')}  {dur}\n"
+            return f"{ts} {eid} {self._c(_GREEN, '● Write ')} {path_lbl} {self._c(_GRAY, '(binary)')}  {dur}\n"
 
         if tool_name == "delete_path":
-            return f"{ts} {self._c(_RED, '● Delete')} {path_lbl}  {dur}\n"
+            return f"{ts} {eid} {self._c(_RED, '● Delete')} {path_lbl}  {dur}\n"
 
         if tool_name == "download_url_to_file":
             url = _truncate(str(a.get("url") or ""), 48)
-            return f"{ts} {self._c(_MAGENTA, '● Fetch ')} {url} → {path_lbl}  {dur}\n"
+            return f"{ts} {eid} {self._c(_MAGENTA, '● Fetch ')} {url} → {path_lbl}  {dur}\n"
 
         if tool_name == "write_file":
             lines = str(a.get("content") or "").splitlines()
             stat = self._c(_GREEN, f"+{len(lines)} lines")
-            hdr = f"{ts} {self._c(_GREEN + _BOLD, '✎ Write ')} {path_lbl}  {stat}  {dur}"
+            hdr = f"{ts} {eid} {self._c(_GREEN + _BOLD, '✎ Write ')} {path_lbl}  {stat}  {dur}"
+            limit = len(lines) if full else _MAX_WRITE_LINES
             body: list[str] = []
-            for idx, ln in enumerate(lines[:_MAX_WRITE_LINES], start=1):
-                safe = _truncate(self._redact(ln), inner_w - 6)
+            for idx, ln in enumerate(lines[:limit], start=1):
+                safe = self._redact(ln) if full else _truncate(self._redact(ln), inner_w - 6)
                 lno = self._c(_GRAY, f"{idx:>3} ")
                 body.append(lno + self._c(_BG_ADD, f"+ {safe}"))
-            if len(lines) > _MAX_WRITE_LINES:
-                body.append(self._c(_GRAY, f"    … (+{len(lines) - _MAX_WRITE_LINES} more lines)"))
+            if not full and len(lines) > _MAX_WRITE_LINES:
+                body.append(self._c(_GRAY, f"    … (+{len(lines) - _MAX_WRITE_LINES} more lines — type 'e {event_id}' to expand)"))
             return self._card(hdr, body, width)
 
         if tool_name == "replace_in_file":
@@ -233,41 +370,139 @@ class TerminalActivityLogger:
             added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
             removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
             stat = f"{self._c(_GREEN, f'+{added}')} {self._c(_RED, f'-{removed}')}"
-            hdr = f"{ts} {self._c(_YELLOW + _BOLD, '✎ Edit  ')} {path_lbl}  {stat}  {dur}"
+            hdr = f"{ts} {eid} {self._c(_YELLOW + _BOLD, '✎ Edit  ')} {path_lbl}  {stat}  {dur}"
 
-            body = []
             rendered_diff = [d for d in diff if not d.startswith(("---", "+++", "@@"))]
-            for ln in rendered_diff[:_MAX_EDIT_LINES]:
-                safe = _truncate(self._redact(ln[1:]), inner_w - 3)
+            limit = len(rendered_diff) if full else _MAX_EDIT_LINES
+            body = []
+            for ln in rendered_diff[:limit]:
+                safe = self._redact(ln[1:]) if full else _truncate(self._redact(ln[1:]), inner_w - 3)
                 if ln.startswith("-"):
                     body.append(self._c(_BG_DEL, f"- {safe}"))
                 elif ln.startswith("+"):
                     body.append(self._c(_BG_ADD, f"+ {safe}"))
                 else:
                     body.append(self._c(_GRAY, f"  {safe}"))
-            if len(rendered_diff) > _MAX_EDIT_LINES:
-                body.append(self._c(_GRAY, f"… (+{len(rendered_diff) - _MAX_EDIT_LINES} more diff lines)"))
+            if not full and len(rendered_diff) > _MAX_EDIT_LINES:
+                body.append(self._c(_GRAY, f"… (+{len(rendered_diff) - _MAX_EDIT_LINES} more diff lines — type 'e {event_id}' to expand)"))
             return self._card(hdr, body, width)
 
         if tool_name == "run_command":
             ws = str(a.get("workspace") or "").strip()
-            cmd = _truncate(self._redact(_collapse_ws(str(a.get("command") or ""))), max(24, width - 38))
+            cmd = _collapse_ws(str(a.get("command") or ""))
+            cmd_disp = self._redact(cmd) if full else _truncate(self._redact(cmd), max(24, width - 42))
             exit_code, out_lines = _parse_exec_output(result_text)
             if exit_code is None or exit_code == 0:
                 badge = self._c(_GREEN, f"✓ {exit_code if exit_code is not None else 0}")
             else:
                 badge = self._c(_RED, f"✗ {exit_code}")
             ws_lbl = self._c(_GRAY, f"{ws} $ ") if ws else "$ "
-            hdr = f"{ts} {self._c(_MAGENTA + _BOLD, '▶ Exec  ')} {ws_lbl}{self._c(_BOLD, cmd)}  {badge}  {dur}"
+            hdr = f"{ts} {eid} {self._c(_MAGENTA + _BOLD, '▶ Exec  ')} {ws_lbl}{self._c(_BOLD, cmd_disp)}  {badge}  {dur}"
+            limit = len(out_lines) if full else _MAX_CMD_OUT_LINES
             body = [
-                _truncate(self._redact(ln), inner_w)
-                for ln in out_lines[:_MAX_CMD_OUT_LINES]
+                self._redact(ln) if full else _truncate(self._redact(ln), inner_w)
+                for ln in out_lines[:limit]
             ]
-            if len(out_lines) > _MAX_CMD_OUT_LINES:
-                body.append(self._c(_GRAY, f"… (+{len(out_lines) - _MAX_CMD_OUT_LINES} more lines)"))
+            if not full and len(out_lines) > _MAX_CMD_OUT_LINES:
+                body.append(self._c(_GRAY, f"… (+{len(out_lines) - _MAX_CMD_OUT_LINES} more lines — type 'e {event_id}' to expand)"))
             return self._card(hdr, body, width)
 
-        return f"{ts} {self._c(_CYAN, '● Tool  ')} {tool_name} {path_lbl}  {dur}\n"
+        return f"{ts} {eid} {self._c(_CYAN, '● Tool  ')} {tool_name} {path_lbl}  {dur}\n"
+
+    def _build_tui_event(
+        self,
+        eid: int,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        result_text: str,
+        is_error: bool,
+        duration_ms: float,
+    ) -> TuiEvent:
+        a = args if isinstance(args, dict) else {}
+        ts = datetime.now().strftime("%H:%M:%S")
+        dur = f"{int(round(duration_ms))}ms"
+        ws = str(a.get("workspace") or "").strip()
+        rel = str(a.get("path") or a.get("source_path") or "").strip().lstrip("/")
+        abs_path = self._resolve_abs_path(ws, rel) if rel else ""
+        file_lbl = self._format_path(a, max_len=56) if (ws or rel) else ""
+
+        if is_error:
+            body = [self._c(_RED, self._redact(ln)) for ln in (result_text or "error").splitlines()]
+            return TuiEvent(eid, ts, "Error ", _RED + _BOLD, tool_name, file_lbl, abs_path, dur, body)
+
+        if tool_name == "list_workspaces":
+            return TuiEvent(eid, ts, "List  ", _CYAN, "workspaces", "", "", dur)
+        if tool_name == "list_files":
+            return TuiEvent(eid, ts, "List  ", _CYAN, "", file_lbl or "/", abs_path, dur)
+        if tool_name == "read_file":
+            start, end = a.get("start_line"), a.get("end_line")
+            span = f"(L{start or 1}-{end or 'end'})" if (start is not None or end is not None) else ""
+            raw_lines = (result_text or "").splitlines()
+            # Cap stored TUI preview lines at 200 for speed while keeping full readability
+            shown = raw_lines[:200]
+            start_num = int(start) if isinstance(start, int) and start > 0 else 1
+            body = [
+                f"{self._c(_GRAY, f'{start_num + i:>4} ')} {_highlight_code(self._redact(ln), color=self._color)}"
+                for i, ln in enumerate(shown)
+            ]
+            if len(raw_lines) > 200:
+                body.append(self._c(_GRAY, f"  … (+{len(raw_lines) - 200} more lines)"))
+            return TuiEvent(eid, ts, "Read  ", _BLUE, span, file_lbl, abs_path, f"{len(raw_lines)}L  {dur}", body)
+        if tool_name == "search_text":
+            q = _truncate(self._redact(str(a.get("query") or "")), 44)
+            raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
+            body = [self._redact(ln) for ln in raw_lines[:100]]
+            return TuiEvent(eid, ts, "Search", _CYAN, self._c(_YELLOW, f'"{q}"'), file_lbl, abs_path, f"{len(raw_lines)} hits  {dur}", body)
+        if tool_name == "write_file":
+            lines = str(a.get("content") or "").splitlines()
+            body = [
+                f"{self._c(_BG_ADD + _FG_ADD, f'{i:>4} + ')}{_highlight_code(self._redact(ln), color=self._color, bg=_BG_ADD, default_fg=_FG_ADD)}"
+                for i, ln in enumerate(lines[:200], start=1)
+            ]
+            if len(lines) > 200:
+                body.append(self._c(_GRAY, f"  … (+{len(lines) - 200} more lines)"))
+            return TuiEvent(eid, ts, "Write ", _GREEN + _BOLD, "", file_lbl, abs_path, f"+{len(lines)} lines  {dur}", body)
+        if tool_name == "replace_in_file":
+            old_lines = str(a.get("old_text") or "").splitlines()
+            new_lines = str(a.get("new_text") or "").splitlines()
+            diff = list(difflib.unified_diff(old_lines, new_lines, lineterm="", n=2))
+            added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
+            removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+            body = []
+            old_no, new_no = 1, 1
+            for ln in diff:
+                if ln.startswith(("---", "+++", "@@")):
+                    continue
+                if ln.startswith("-"):
+                    body.append(
+                        f"{self._c(_BG_DEL + _FG_DEL, f'{old_no:>4} - ')}{_highlight_code(self._redact(ln[1:]), color=self._color, bg=_BG_DEL, default_fg=_FG_DEL)}"
+                    )
+                    old_no += 1
+                elif ln.startswith("+"):
+                    body.append(
+                        f"{self._c(_BG_ADD + _FG_ADD, f'{new_no:>4} + ')}{_highlight_code(self._redact(ln[1:]), color=self._color, bg=_BG_ADD, default_fg=_FG_ADD)}"
+                    )
+                    new_no += 1
+                else:
+                    body.append(
+                        f"{self._c(_GRAY, f'{new_no:>4}   ')}{_highlight_code(self._redact(ln[1:]), color=self._color)}"
+                    )
+                    old_no += 1
+                    new_no += 1
+            return TuiEvent(eid, ts, "Edit  ", _YELLOW + _BOLD, "", file_lbl, abs_path, f"+{added} -{removed}  {dur}", body)
+        if tool_name == "run_command":
+            cmd = _truncate(self._redact(_collapse_ws(str(a.get("command") or ""))), 60)
+            code, out_lines = _parse_exec_output(result_text)
+            badge = f"✓ {code if code is not None else 0}" if (code is None or code == 0) else f"✗ {code}"
+            body = [self._redact(ln) for ln in out_lines]
+            ws_lbl = f"{ws} $ " if ws else "$ "
+            return TuiEvent(eid, ts, "Exec  ", _MAGENTA + _BOLD, f"{ws_lbl}{cmd}", "", "", f"{badge}  {dur}", body)
+        if tool_name == "delete_path":
+            return TuiEvent(eid, ts, "Delete", _RED, "", file_lbl, abs_path, dur)
+        if tool_name == "move_or_rename":
+            dst = str(a.get("destination_path") or "").strip().lstrip("/")
+            return TuiEvent(eid, ts, "Move  ", _YELLOW, f"→ {dst}", file_lbl, abs_path, dur)
+        return TuiEvent(eid, ts, "Tool  ", _CYAN, tool_name, file_lbl, abs_path, dur)
 
     def log_tool_call(
         self,
@@ -278,10 +513,69 @@ class TerminalActivityLogger:
         duration_ms: float,
     ) -> None:
         try:
-            rendered = self.format_tool_call(tool_name, args, result_text, is_error, duration_ms)
             with self._lock:
+                self._seq += 1
+                eid = self._seq
+                if self._tui is not None:
+                    self._tui.push_event(
+                        self._build_tui_event(eid, tool_name, args, result_text, is_error, duration_ms)
+                    )
+                    return
+                rendered = self._build_tool_view(
+                    eid, tool_name, args, result_text, is_error, duration_ms, full=False
+                )
+                full_rendered = self._build_tool_view(
+                    eid, tool_name, args, result_text, is_error, duration_ms, full=True
+                )
+                self._history.append((eid, tool_name, full_rendered))
                 sys.stdout.write(rendered)
                 sys.stdout.flush()
         except Exception:
             # Never allow console formatting issues to disrupt MCP execution.
             pass
+
+    def start_interactive_controls(self) -> None:
+        """Start a lightweight daemon thread for collapse/expand shortcuts on TTY."""
+        try:
+            if not sys.stdin.isatty():
+                return
+        except Exception:
+            return
+
+        def _loop() -> None:
+            for raw in sys.stdin:
+                cmd = raw.strip().lower()
+                if not cmd:
+                    continue
+                with self._lock:
+                    if cmd == "c":
+                        self._compact = not self._compact
+                        state = "COMPACT (1-line)" if self._compact else "PREVIEW (cards)"
+                        sys.stdout.write(self._c(_CYAN, f"· View mode -> {state}\n"))
+                        sys.stdout.flush()
+                    elif cmd == "e" or cmd.startswith("e "):
+                        target_id: int | None = None
+                        parts = cmd.split()
+                        if len(parts) == 2 and parts[1].lstrip("#").isdigit():
+                            target_id = int(parts[1].lstrip("#"))
+                        match: str | None = None
+                        if target_id is None and self._history:
+                            match = self._history[-1][2]
+                        elif target_id is not None:
+                            for eid, _name, full_txt in reversed(self._history):
+                                if eid == target_id:
+                                    match = full_txt
+                                    break
+                        if match:
+                            sys.stdout.write(match)
+                        else:
+                            sys.stdout.write(self._c(_GRAY, "· No matching event in recent history\n"))
+                        sys.stdout.flush()
+                    elif cmd in ("?", "help"):
+                        sys.stdout.write(
+                            self._c(_GRAY, "· Keys: [c]+Enter toggle compact/cards | [e]+Enter expand latest | [e <id>]+Enter expand #id\n")
+                        )
+                        sys.stdout.flush()
+
+        t = threading.Thread(target=_loop, name="folderpass-console-keys", daemon=True)
+        t.start()
