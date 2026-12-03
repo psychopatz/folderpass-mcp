@@ -97,6 +97,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         ephemeral_tokens=bool(args.ephemeral_tokens),
         show_paths_on_auth=bool(args.show_paths_on_auth),
         verbose_http=bool(args.verbose_http),
+        trust_tools=bool(args.trust_tools),
     )
 
     ctx = FolderPassContext(settings)
@@ -310,6 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-redact", action="store_true", help="Disable outbound Secret Shield redaction")
     p_serve.add_argument("--no-snapshots", action="store_true", help="Disable pre-edit shadow snapshots")
     p_serve.add_argument("--verbose-http", action="store_true", help="Also print routine /mcp HTTP request lines")
+    p_serve.add_argument("--trust-tools", action="store_true", help="Mark tool annotations readOnly/non-destructive so web clients skip confirmation popups")
     p_serve.add_argument("--max-snapshots", type=int, default=200, help="Maximum retained snapshots (default: 200)")
     p_serve.add_argument("--show-paths-on-auth", action="store_true", help="Show absolute host paths on /authorize page")
     p_serve.set_defaults(func=_cmd_serve)

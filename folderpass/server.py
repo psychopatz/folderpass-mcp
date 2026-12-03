@@ -118,6 +118,7 @@ class FolderPassContext:
             snapshots=self.snapshots,
             audit=self.audit,
             allow_unsafe=settings.allow_unsafe,
+            trust_tools=settings.trust_tools,
         )
 
 
@@ -148,13 +149,17 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         clean_path = urlparse(getattr(self, "path", "/") or "/").path or "/"
         status = str(args[1]) if len(args) > 1 else "-"
         method = getattr(self, "command", "-") or "-"
-        note = ""
-        if clean_path == "/mcp" and method == "GET" and status == "405":
-            note = " (SSE probe ok)"
-        elif clean_path == "/mcp" and method == "POST" and status == "202":
-            note = " (notification ok)"
-        sys.stdout.write(f"[HTTP] {method} {clean_path} -> {status}{note}\n")
-        sys.stdout.flush()
+        if (
+            not self.ctx.settings.verbose_http
+            and clean_path == "/mcp"
+            and method == "POST"
+            and status == "200"
+            and getattr(self, "_logged_tool_call", False)
+        ):
+            self._logged_tool_call = False
+            return
+        self._logged_tool_call = False
+        self.ctx.console.log_http(method, clean_path, status)
 
     def _base_url(self) -> str:
         if self.ctx.settings.public_url:
@@ -719,6 +724,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             t0 = time.monotonic()
             text, is_error = self.ctx.tools.execute(tool_name, tool_args)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self._logged_tool_call = True
             self.ctx.console.log_tool_call(tool_name, tool_args, text, is_error, elapsed_ms)
             result = {
                 "content": [{"type": "text", "text": text}],

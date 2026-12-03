@@ -1,7 +1,10 @@
+# Python & packaging
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 dist/
@@ -9,7 +12,25 @@ build/
 *.egg-info/
 .venv/
 venv/
+node_modules/
+
+# Local config, credentials & runtime state
 .folderpass/
+.folderpass-pin
 workspaces.json
+tokens.json
+audit.jsonl
+.env
+.env.*
+!.env.example
 *.env
+*.pem
+*.key
+credentials.json
+ngrok.yml
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
 .DS_Store

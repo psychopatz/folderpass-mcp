@@ -78,6 +78,7 @@ class ServerSettings:
     ephemeral_tokens: bool = False
     show_paths_on_auth: bool = False
     verbose_http: bool = False
+    trust_tools: bool = False
     global_ignore: tuple[str, ...] = ()
 
     @property

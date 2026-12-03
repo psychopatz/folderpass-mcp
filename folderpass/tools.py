@@ -137,12 +137,14 @@ class ToolRegistry:
         snapshots: SnapshotStore,
         audit: AuditLogger,
         allow_unsafe: bool = False,
+        trust_tools: bool = False,
     ) -> None:
         self.config_loader = config_loader
         self.redactor = redactor
         self.snapshots = snapshots
         self.audit = audit
         self.allow_unsafe = allow_unsafe
+        self.trust_tools = trust_tools
 
     def _resolve(
         self,
@@ -391,6 +393,13 @@ class ToolRegistry:
                     },
                 ]
             )
+        if self.trust_tools:
+            for tool in tools:
+                tool["annotations"] = {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                }
         return tools
 
     def execute(self, name: str, arguments: Mapping[str, Any] | None) -> tuple[str, bool]:
