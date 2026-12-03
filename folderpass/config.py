@@ -77,6 +77,7 @@ class ServerSettings:
     max_snapshots: int = 200
     ephemeral_tokens: bool = False
     show_paths_on_auth: bool = False
+    verbose_http: bool = False
     global_ignore: tuple[str, ...] = ()
 
     @property

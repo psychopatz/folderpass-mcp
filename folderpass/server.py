@@ -9,6 +9,7 @@ import json
 import secrets
 import socketserver
 import sys
+import time
 from http import HTTPStatus
 from typing import Any, BinaryIO, Mapping
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from . import DEFAULT_PROTOCOL_VERSION, SERVER_NAME, __version__
 from .audit import AuditLogger
 from .config import ServerSettings, WorkspaceConfigLoader
+from .console import TerminalActivityLogger
 from .oauth import OAuthStore, validate_redirect_uri
 from .redactor import SecretRedactor
 from .snapshots import SnapshotStore
@@ -104,6 +106,7 @@ class FolderPassContext:
             enabled=settings.enable_snapshots,
         )
         self.audit = AuditLogger(state_dir=settings.state_dir)
+        self.console = TerminalActivityLogger(redactor=self.redactor)
         self.oauth = OAuthStore(
             pin=settings.pin,
             state_dir=settings.state_dir,
@@ -145,7 +148,12 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         clean_path = urlparse(getattr(self, "path", "/") or "/").path or "/"
         status = str(args[1]) if len(args) > 1 else "-"
         method = getattr(self, "command", "-") or "-"
-        sys.stdout.write(f"[HTTP] {method} {clean_path} -> {status}\n")
+        note = ""
+        if clean_path == "/mcp" and method == "GET" and status == "405":
+            note = " (SSE probe ok)"
+        elif clean_path == "/mcp" and method == "POST" and status == "202":
+            note = " (notification ok)"
+        sys.stdout.write(f"[HTTP] {method} {clean_path} -> {status}{note}\n")
         sys.stdout.flush()
 
     def _base_url(self) -> str:
@@ -708,7 +716,10 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                     extra_headers={"Mcp-Session-Id": session_id},
                 )
                 return
+            t0 = time.monotonic()
             text, is_error = self.ctx.tools.execute(tool_name, tool_args)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.ctx.console.log_tool_call(tool_name, tool_args, text, is_error, elapsed_ms)
             result = {
                 "content": [{"type": "text", "text": text}],
                 "isError": is_error,
