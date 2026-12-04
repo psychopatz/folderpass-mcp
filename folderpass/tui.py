@@ -38,6 +38,8 @@ _GRAY = "\033[38;5;244m"
 _BORDER = "\033[38;5;240m"
 _CYAN = "\033[38;5;81m"
 _BG_BAR = "\033[48;5;236m\033[38;5;252m"
+_BG_STICKY = "\033[48;2;36;40;56m"
+_BG_PILL = "\033[48;2;45;95;165m\033[38;5;231m\033[1m"
 
 _SGR_MOUSE_RE = re.compile(r"\033\[<(\d+);(\d+);(\d+)([mM])")
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m|\033\]8;;[^\033]*\033\\")
@@ -131,6 +133,8 @@ class FolderPassTUI:
         self._stop = threading.Event()
         # Maps 1-based screen row -> (TuiEvent, file_col_start, file_col_end)
         self._row_hitmap: dict[int, tuple[TuiEvent, int, int]] = {}
+        # Optional clickable bottom-center jump-to-latest pill: (row, col1, col2)
+        self._jump_pill_hit: tuple[int, int, int] | None = None
         self._status_msg = ""
 
     def push_event(self, ev: TuiEvent) -> None:
@@ -142,44 +146,52 @@ class FolderPassTUI:
         self._stop.set()
         self._dirty.set()
 
-    def _build_lines(self, width: int) -> list[tuple[str, TuiEvent | None, int, int]]:
-        """Build flattened display rows: (rendered_line, hit_event, file_c1, file_c2)."""
-        rows: list[tuple[str, TuiEvent | None, int, int]] = []
+    def _format_event_header(self, ev: TuiEvent, *, sticky: bool = False) -> tuple[str, int, int]:
+        has_body = bool(ev.body_lines)
+        if has_body:
+            arrow = f"{_CYAN}{'▾' if ev.expanded else '▸'}{_RESET}"
+        else:
+            arrow = f"{_GRAY}·{_RESET}"
+
+        bg = _BG_STICKY if sticky else ""
+        eid_str = f"#{ev.event_id}" if ev.event_id > 0 else "  "
+        prefix = f"{bg}{_GRAY}{ev.ts} {eid_str:>3}{_RESET}{bg} {arrow}{bg} {ev.tag_color}{ev.tag}{_RESET}{bg} "
+        prefix_vis = _visible_len(prefix)
+
+        file_c1 = -1
+        file_c2 = -1
+        parts = [prefix]
+        if ev.file_label:
+            file_c1 = prefix_vis + 1
+            lbl = f"{_UNDERLINE}{ev.file_label}{_RESET}{bg}" if ev.file_path else ev.file_label
+            parts.append(lbl)
+            file_c2 = file_c1 + _visible_len(ev.file_label) - 1
+            if ev.summary:
+                parts.append(" " + ev.summary)
+        elif ev.summary:
+            parts.append(ev.summary)
+
+        if ev.meta:
+            parts.append(f"  {_GRAY}{ev.meta}{_RESET}{bg}")
+        if sticky:
+            parts.append(f"  {_CYAN}[click to collapse]{_RESET}{bg}")
+
+        return "".join(parts), file_c1, file_c2
+
+    def _build_lines(self, width: int) -> list[tuple[str, TuiEvent | None, int, int, TuiEvent | None]]:
+        """Build flattened display rows: (rendered_line, hit_event, file_c1, file_c2, owner_event)."""
+        rows: list[tuple[str, TuiEvent | None, int, int, TuiEvent | None]] = []
         for ev in self._events:
             if self._hide_noise and ev.tag.strip() in ("Probe", "Close", "Event"):
                 continue
             has_body = bool(ev.body_lines)
-            if has_body:
-                arrow = f"{_CYAN}{'▾' if ev.expanded else '▸'}{_RESET}"
-            else:
-                arrow = f"{_GRAY}·{_RESET}"
-
-            eid_str = f"#{ev.event_id}" if ev.event_id > 0 else "  "
-            prefix = f"{_GRAY}{ev.ts} {eid_str:>3}{_RESET} {arrow} {ev.tag_color}{ev.tag}{_RESET} "
-            prefix_vis = _visible_len(prefix)
-
-            file_c1 = -1
-            file_c2 = -1
-            parts = [prefix]
-            if ev.file_label:
-                file_c1 = prefix_vis + 1
-                lbl = f"{_UNDERLINE}{ev.file_label}{_RESET}" if ev.file_path else ev.file_label
-                parts.append(lbl)
-                file_c2 = file_c1 + _visible_len(ev.file_label) - 1
-                if ev.summary:
-                    parts.append(" " + ev.summary)
-            elif ev.summary:
-                parts.append(ev.summary)
-
-            if ev.meta:
-                parts.append(f"  {_GRAY}{ev.meta}{_RESET}")
-
-            rows.append(("".join(parts), ev, file_c1, file_c2))
+            hdr_line, file_c1, file_c2 = self._format_event_header(ev, sticky=False)
+            rows.append((hdr_line, ev, file_c1, file_c2, ev))
 
             if has_body and ev.expanded:
                 for ln in ev.body_lines:
-                    rows.append((f"      {_BORDER}│{_RESET} {ln}", None, -1, -1))
-                rows.append((f"      {_BORDER}╰{'─' * min(width - 8, 68)}{_RESET}", None, -1, -1))
+                    rows.append((f"      {_BORDER}│{_RESET} {ln}", None, -1, -1, ev))
+                rows.append((f"      {_BORDER}╰{'─' * min(width - 8, 68)}{_RESET}", None, -1, -1, ev))
 
         return rows
 
@@ -198,7 +210,13 @@ class FolderPassTUI:
 
             end_idx = total - self._scroll_from_bottom
             start_idx = max(0, end_idx - body_h)
-            visible = all_rows[start_idx:end_idx]
+            visible = list(all_rows[start_idx:end_idx])
+
+            # Sticky header: if top visible row is inside an expanded card whose header scrolled off
+            if visible and visible[0][1] is None and visible[0][4] is not None and visible[0][4].expanded:
+                owner = visible[0][4]
+                sh_line, sh_c1, sh_c2 = self._format_event_header(owner, sticky=True)
+                visible[0] = (sh_line, owner, sh_c1, sh_c2, owner)
 
             # Build frame in memory and write once (flicker-free)
             out: list[str] = ["\033[H"]
@@ -206,10 +224,19 @@ class FolderPassTUI:
             out.append(f"{_BG_BAR}{title[:width]:<{width}}{_RESET}\r\n")
 
             self._row_hitmap.clear()
+            self._jump_pill_hit = None
+            show_pill = self._scroll_from_bottom > 0 and body_h >= 3
+
             for i in range(body_h):
                 screen_row = i + 2
+                if show_pill and i == body_h - 1:
+                    pill_txt = "  ↓ Jump to latest  "
+                    pad_left = max(0, (width - len(pill_txt)) // 2)
+                    self._jump_pill_hit = (screen_row, pad_left + 1, pad_left + len(pill_txt))
+                    out.append(f"{' ' * pad_left}{_BG_PILL}{pill_txt}{_RESET}\033[K\r\n")
+                    continue
                 if i < len(visible):
-                    line, ev, fc1, fc2 = visible[i]
+                    line, ev, fc1, fc2, _owner = visible[i]
                     if ev is not None:
                         self._row_hitmap[screen_row] = (ev, fc1, fc2)
                     safe_line = _clip_ansi(line, width)
@@ -222,7 +249,7 @@ class FolderPassTUI:
             status = f"  │  {self._status_msg}" if self._status_msg else ""
             footer = (
                 f" [{scroll_lbl}]{filt_lbl} Events: {len(self._events)}  │  "
-                f"Click ▸/▾ • Click file • [f] filter • [u] undo • [a] all • [c] clear • [q] quit{status}"
+                f"Click ▸/▾ • Click file • [f] filter • [u] undo • [a] all • [c] clear • [Ctrl+C] quit{status}"
             )
             out.append(f"{_BG_BAR}{footer[:width]:<{width}}{_RESET}")
 
@@ -241,6 +268,12 @@ class FolderPassTUI:
                 return
             if btn != 0:  # Only left-click
                 return
+            if self._jump_pill_hit is not None:
+                pr, pc1, pc2 = self._jump_pill_hit
+                if row == pr and pc1 <= col <= pc2:
+                    self._scroll_from_bottom = 0
+                    self._status_msg = ""
+                    return
             hit = self._row_hitmap.get(row)
             if not hit:
                 return
@@ -295,7 +328,7 @@ class FolderPassTUI:
 
             ch = buf[0]
             buf = buf[1:]
-            if ch in ("q", "Q", "\x03"):  # q or Ctrl+C
+            if ch in ("\x03", "\x11"):  # Ctrl+C or Ctrl+Q
                 self._stop.set()
                 return ""
             if ch in ("a", "A"):

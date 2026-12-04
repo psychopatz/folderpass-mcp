@@ -381,7 +381,7 @@ class ToolRegistry:
                             "properties": {
                                 "workspace": {"type": "string"},
                                 "command": {"type": "string"},
-                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 120},
                             },
                             "required": ["workspace", "command"],
                         },
@@ -905,7 +905,7 @@ class ToolRegistry:
         command = str(args.get("command") or "").strip()
         if not command:
             raise ToolExecutionError("'command' must be non-empty")
-        timeout = max(1, min(int(args.get("timeout_sec", 30)), 120))
+        timeout = max(1, min(int(args.get("timeout_sec", 120)), 600))
 
         try:
             proc = subprocess.run(
@@ -917,7 +917,14 @@ class ToolRegistry:
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ToolExecutionError(f"Command timed out after {timeout}s") from exc
+            partial_parts: list[str] = [f"Command timed out after {timeout}s"]
+            out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            if out_s.strip():
+                partial_parts.append(f"--- partial stdout ---\n{out_s[-2000:]}")
+            if err_s.strip():
+                partial_parts.append(f"--- partial stderr ---\n{err_s[-1000:]}")
+            raise ToolExecutionError("\n".join(partial_parts)) from exc
 
         combined = f"exit_code={proc.returncode}\n"
         if proc.stdout:

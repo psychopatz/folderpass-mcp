@@ -37,9 +37,11 @@ _YELLOW = "\033[38;5;221m"
 _MAGENTA = "\033[38;5;177m"
 _RED = "\033[38;5;203m"
 
-# Subtle truecolor diff background tints (calm VS Code / Antigravity style)
+# Subtle truecolor diff & block background tints (calm VS Code / Antigravity style)
 _BG_DEL = "\033[48;2;56;24;28m"
 _BG_ADD = "\033[48;2;20;44;28m"
+_BG_CMD = "\033[48;2;28;32;50m"
+_BG_OUT = "\033[48;2;22;32;36m"
 _FG_DEL = "\033[38;5;217m"
 _FG_ADD = "\033[38;5;157m"
 
@@ -451,7 +453,7 @@ class TerminalActivityLogger:
         if tool_name == "search_text":
             q = _truncate(self._redact(str(a.get("query") or "")), 44)
             raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
-            body = [self._redact(ln) for ln in raw_lines[:100]]
+            body = [_highlight_code(self._redact(ln), color=self._color) for ln in raw_lines[:100]]
             return TuiEvent(eid, ts, "Search", _CYAN, self._c(_YELLOW, f'"{q}"'), file_lbl, abs_path, f"{len(raw_lines)} hits  {dur}", body)
         if tool_name == "write_file":
             lines = str(a.get("content") or "").splitlines()
@@ -491,12 +493,21 @@ class TerminalActivityLogger:
                     new_no += 1
             return TuiEvent(eid, ts, "Edit  ", _YELLOW + _BOLD, "", file_lbl, abs_path, f"+{added} -{removed}  {dur}", body)
         if tool_name == "run_command":
-            cmd = _truncate(self._redact(_collapse_ws(str(a.get("command") or ""))), 60)
+            raw_cmd = str(a.get("command") or "").strip()
+            cmd_preview = _truncate(self._redact(_collapse_ws(raw_cmd)), 60)
             code, out_lines = _parse_exec_output(result_text)
             badge = f"✓ {code if code is not None else 0}" if (code is None or code == 0) else f"✗ {code}"
-            body = [self._redact(ln) for ln in out_lines]
+            body: list[str] = [self._c(_BG_CMD + _CYAN + _BOLD, " $ Command ")]
+            for cln in raw_cmd.splitlines()[:80]:
+                body.append(self._c(_BG_CMD, "  ") + _highlight_code(self._redact(cln), color=self._color, bg=_BG_CMD))
+            if out_lines:
+                body.append(self._c(_BG_OUT + _YELLOW + _BOLD, " ↳ Output  "))
+                for oln in out_lines[:300]:
+                    body.append(self._c(_BG_OUT, "  ") + _highlight_code(self._redact(oln), color=self._color, bg=_BG_OUT))
+                if len(out_lines) > 300:
+                    body.append(self._c(_GRAY, f"  … (+{len(out_lines) - 300} more lines)"))
             ws_lbl = f"{ws} $ " if ws else "$ "
-            return TuiEvent(eid, ts, "Exec  ", _MAGENTA + _BOLD, f"{ws_lbl}{cmd}", "", "", f"{badge}  {dur}", body)
+            return TuiEvent(eid, ts, "Exec  ", _MAGENTA + _BOLD, f"{ws_lbl}{cmd_preview}", "", "", f"{badge}  {dur}", body)
         if tool_name == "delete_path":
             return TuiEvent(eid, ts, "Delete", _RED, "", file_lbl, abs_path, dur)
         if tool_name == "move_or_rename":
