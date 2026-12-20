@@ -107,6 +107,8 @@ class TuiEvent:
     meta: str = ""
     body_lines: list[str] = field(default_factory=list)
     expanded: bool = False
+    row_bg: str = ""
+    border_color: str = ""
 
 
 class FolderPassTUI:
@@ -153,7 +155,7 @@ class FolderPassTUI:
         else:
             arrow = f"{_GRAY}·{_RESET}"
 
-        bg = _BG_STICKY if sticky else ""
+        bg = _BG_STICKY if sticky else ev.row_bg
         eid_str = f"#{ev.event_id}" if ev.event_id > 0 else "  "
         prefix = f"{bg}{_GRAY}{ev.ts} {eid_str:>3}{_RESET}{bg} {arrow}{bg} {ev.tag_color}{ev.tag}{_RESET}{bg} "
         prefix_vis = _visible_len(prefix)
@@ -186,12 +188,19 @@ class FolderPassTUI:
                 continue
             has_body = bool(ev.body_lines)
             hdr_line, file_c1, file_c2 = self._format_event_header(ev, sticky=False)
+            if ev.row_bg:
+                pad = max(0, width - _visible_len(hdr_line))
+                hdr_line = f"{hdr_line}{ev.row_bg}{' ' * pad}{_RESET}"
             rows.append((hdr_line, ev, file_c1, file_c2, ev))
 
             if has_body and ev.expanded:
+                bcol = ev.border_color or _BORDER
+                bar = "┃" if ev.border_color else "│"
+                corner = "┗" if ev.border_color else "╰"
+                horiz = "━" if ev.border_color else "─"
                 for ln in ev.body_lines:
-                    rows.append((f"      {_BORDER}│{_RESET} {ln}", None, -1, -1, ev))
-                rows.append((f"      {_BORDER}╰{'─' * min(width - 8, 68)}{_RESET}", None, -1, -1, ev))
+                    rows.append((f"      {bcol}{bar}{_RESET} {ln}", None, -1, -1, ev))
+                rows.append((f"      {bcol}{corner}{horiz * min(width - 8, 68)}{_RESET}", None, -1, -1, ev))
 
         return rows
 

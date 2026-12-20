@@ -29,6 +29,10 @@ class AuditLogger:
         error: str = "",
         redactions: int = 0,
         snapshot_id: str | None = None,
+        decision: str = "",
+        reason: str = "",
+        command: str = "",
+        exit_code: int | None = None,
     ) -> None:
         record: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -41,6 +45,14 @@ class AuditLogger:
             record["workspace"] = workspace
         if path:
             record["path"] = path
+        if decision:
+            record["decision"] = decision
+        if reason:
+            record["reason"] = reason[:240]
+        if command:
+            record["command"] = command[:400]
+        if exit_code is not None:
+            record["exit_code"] = int(exit_code)
         if error:
             record["error"] = error[:300]
         if redactions:

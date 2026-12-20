@@ -42,6 +42,11 @@ _BG_DEL = "\033[48;2;56;24;28m"
 _BG_ADD = "\033[48;2;20;44;28m"
 _BG_CMD = "\033[48;2;28;32;50m"
 _BG_OUT = "\033[48;2;22;32;36m"
+_BG_SUDO_TAG = "\033[48;2;168;34;48m\033[38;5;231m\033[1m"
+_BG_SUDO_WAIT_TAG = "\033[48;2;155;98;18m\033[38;5;231m\033[1m"
+_BG_SUDO_ROW = "\033[48;2;46;18;24m"
+_BG_SUDO_WAIT_ROW = "\033[48;2;46;34;16m"
+_BG_SUDO_SCRIPT = "\033[48;2;36;18;24m"
 _FG_DEL = "\033[38;5;217m"
 _FG_ADD = "\033[38;5;157m"
 
@@ -305,6 +310,41 @@ class TerminalActivityLogger:
         dur = self._c(_GRAY, f"{int(round(duration_ms))}ms")
         path_lbl = self._format_path(a, max_len=max(24, width - 38))
 
+        if tool_name == "run_sudo_command":
+            ws = str(a.get("workspace") or "").strip()
+            raw_cmd = str(a.get("command") or "").strip()
+            cmd = _collapse_ws(raw_cmd)
+            reason = _collapse_ws(str(a.get("reason") or ""))
+            cmd_disp = self._redact(cmd) if full else _truncate(self._redact(cmd), max(24, width - 48))
+            badge, _plain_badge = self._sudo_outcome_badge(result_text, is_error)
+            ws_lbl = self._c(_RED + _BOLD, f"{ws} # ") if ws else self._c(_RED + _BOLD, "# ")
+            tag_lbl = self._c(_BG_SUDO_TAG, " SUDO ")
+            hdr = f"{ts} {eid} {tag_lbl} {ws_lbl}{self._c(_BOLD, cmd_disp)}  {badge}  {dur}"
+            body: list[str] = []
+            if reason:
+                reason_disp = self._redact(reason) if full else _truncate(self._redact(reason), inner_w - 10)
+                body.append(self._c(_YELLOW + _BOLD, "Reason: ") + self._c(_YELLOW, reason_disp))
+            cmd_lines = raw_cmd.splitlines() or [raw_cmd]
+            cmd_limit = len(cmd_lines) if full else min(6, len(cmd_lines))
+            for idx, cln in enumerate(cmd_lines[:cmd_limit], start=1):
+                safe = self._redact(cln) if full else _truncate(self._redact(cln), inner_w - 8)
+                body.append(self._c(_RED, f"{idx:>3} # ") + self._c(_BG_SUDO_SCRIPT, safe))
+            if not full and len(cmd_lines) > cmd_limit:
+                body.append(self._c(_GRAY, f"    … (+{len(cmd_lines) - cmd_limit} more script lines — type 'e {event_id}' to expand)"))
+            if is_error:
+                err_lines = (result_text or "error").splitlines()
+                shown = err_lines if full else err_lines[:3]
+                for ln in shown:
+                    body.append(self._c(_RED + _BOLD, "✗ ") + self._c(_RED, _truncate(self._redact(ln), inner_w - 4)))
+            else:
+                _code, out_lines = _parse_exec_output(result_text)
+                limit = len(out_lines) if full else _MAX_CMD_OUT_LINES
+                for ln in out_lines[:limit]:
+                    body.append(self._redact(ln) if full else _truncate(self._redact(ln), inner_w))
+                if not full and len(out_lines) > _MAX_CMD_OUT_LINES:
+                    body.append(self._c(_GRAY, f"… (+{len(out_lines) - _MAX_CMD_OUT_LINES} more lines — type 'e {event_id}' to expand)"))
+            return self._card(hdr, body, width)
+
         if is_error:
             err_lines = (result_text or "error").splitlines()
             shown = err_lines if full else err_lines[:2]
@@ -411,6 +451,79 @@ class TerminalActivityLogger:
 
         return f"{ts} {eid} {self._c(_CYAN, '● Tool  ')} {tool_name} {path_lbl}  {dur}\n"
 
+    def _sudo_outcome_badge(self, result_text: str, is_error: bool) -> tuple[str, str]:
+        """Return `(colored_badge, plain_badge)` for a completed or rejected sudo call."""
+        if is_error:
+            low = (result_text or "").lower()
+            if "denied" in low or "cancelled" in low or "canceled" in low:
+                return self._c(_YELLOW + _BOLD, "⊘ DENIED"), "⊘ DENIED"
+            if "timed out" in low or "timeout" in low:
+                return self._c(_YELLOW + _BOLD, "⏱ TIMEOUT"), "⏱ TIMEOUT"
+            if "blocked" in low or "catastrophic" in low:
+                return self._c(_RED + _BOLD, "⛔ BLOCKED"), "⛔ BLOCKED"
+            if "cooldown" in low:
+                return self._c(_YELLOW + _BOLD, "⏳ COOLDOWN"), "⏳ COOLDOWN"
+            if "not authorized" in low or "authentication" in low:
+                return self._c(_RED + _BOLD, "✗ AUTH FAIL"), "✗ AUTH FAIL"
+            return self._c(_RED + _BOLD, "✗ ERROR"), "✗ ERROR"
+
+        code, _ = _parse_exec_output(result_text)
+        rc = code if code is not None else 0
+        if rc == 0:
+            return self._c(_GREEN + _BOLD, "✓ ROOT (0)"), "✓ ROOT (0)"
+        return self._c(_RED + _BOLD, f"✗ ROOT ({rc})"), f"✗ ROOT ({rc})"
+
+    def log_sudo_pending(
+        self,
+        workspace: str,
+        command: str,
+        reason: str,
+        warnings: tuple[str, ...] = (),
+    ) -> None:
+        """Emit an immediate live log line when the native desktop sudo popup opens."""
+        try:
+            with self._lock:
+                ts = datetime.now().strftime("%H:%M:%S")
+                cmd_preview = _truncate(self._redact(_collapse_ws(command)), 52)
+                reason_preview = _truncate(self._redact(_collapse_ws(reason)), 70)
+                ws_lbl = f"{workspace} # " if workspace else "# "
+                risk_txt = " [HIGH RISK]" if warnings else ""
+                if self._tui is not None:
+                    body: list[str] = [
+                        self._c(_YELLOW + _BOLD, "  ⏳ Waiting for native desktop approval + OS authentication…"),
+                        self._c(_YELLOW, f"  Reason: {reason_preview}"),
+                    ]
+                    if warnings:
+                        for w in warnings:
+                            body.append(self._c(_RED + _BOLD, f"  ⚠ {w}"))
+                    ev = TuiEvent(
+                        0,
+                        ts,
+                        " SUDO ",
+                        _BG_SUDO_WAIT_TAG,
+                        f"⏳ Awaiting popup • {ws_lbl}{cmd_preview}",
+                        "",
+                        "",
+                        f"PENDING{risk_txt}",
+                        body,
+                        expanded=False,
+                        row_bg=_BG_SUDO_WAIT_ROW,
+                        border_color=_YELLOW,
+                    )
+                    self._tui.push_event(ev)
+                    return
+                ts_c = self._c(_GRAY, ts)
+                tag_c = self._c(_BG_SUDO_WAIT_TAG, " SUDO ")
+                msg = (
+                    f"{ts_c}   · {tag_c} {self._c(_YELLOW + _BOLD, '⏳ Awaiting desktop approval')} "
+                    f"{self._c(_RED, ws_lbl)}{self._c(_BOLD, cmd_preview)}"
+                    f"{self._c(_RED + _BOLD, risk_txt)}\n"
+                )
+                sys.stdout.write(msg)
+                sys.stdout.flush()
+        except Exception:
+            pass
+
     def _build_tui_event(
         self,
         eid: int,
@@ -427,6 +540,54 @@ class TerminalActivityLogger:
         rel = str(a.get("path") or a.get("source_path") or "").strip().lstrip("/")
         abs_path = self._resolve_abs_path(ws, rel) if rel else ""
         file_lbl = self._format_path(a, max_len=56) if (ws or rel) else ""
+
+        if tool_name == "run_sudo_command":
+            raw_cmd = str(a.get("command") or "").strip()
+            reason = _collapse_ws(str(a.get("reason") or ""))
+            cmd_preview = _truncate(self._redact(_collapse_ws(raw_cmd)), 54)
+            _c_badge, plain_badge = self._sudo_outcome_badge(result_text, is_error)
+            body: list[str] = []
+            if reason:
+                body.append(self._c(_YELLOW + _BOLD, " Reason  ") + self._c(_YELLOW, self._redact(reason)))
+            script_lines = raw_cmd.splitlines() or [raw_cmd]
+            line_lbl = "line" if len(script_lines) == 1 else "lines"
+            body.append(self._c(_BG_SUDO_TAG, f" # Root Script ({len(script_lines)} {line_lbl}) "))
+            for idx, cln in enumerate(script_lines[:80], start=1):
+                lno = self._c(_RED, f"{idx:>3} ")
+                body.append(
+                    self._c(_BG_SUDO_SCRIPT, " ")
+                    + lno
+                    + _highlight_code(self._redact(cln), color=self._color, bg=_BG_SUDO_SCRIPT)
+                )
+            if len(script_lines) > 80:
+                body.append(self._c(_GRAY, f"  … (+{len(script_lines) - 80} more script lines)"))
+            if is_error:
+                body.append(self._c(_BG_DEL + _RED + _BOLD, " ✗ Outcome "))
+                for eln in (result_text or "error").splitlines()[:40]:
+                    body.append(self._c(_RED, "  " + self._redact(eln)))
+            else:
+                _code, out_lines = _parse_exec_output(result_text)
+                if out_lines:
+                    body.append(self._c(_BG_OUT + _YELLOW + _BOLD, " ↳ Output  "))
+                    for oln in out_lines[:300]:
+                        body.append(self._c(_BG_OUT, "  ") + _highlight_code(self._redact(oln), color=self._color, bg=_BG_OUT))
+                    if len(out_lines) > 300:
+                        body.append(self._c(_GRAY, f"  … (+{len(out_lines) - 300} more lines)"))
+            ws_lbl = f"{ws} # " if ws else "# "
+            return TuiEvent(
+                eid,
+                ts,
+                " SUDO ",
+                _BG_SUDO_TAG,
+                f"{ws_lbl}{cmd_preview}",
+                "",
+                "",
+                f"{plain_badge}  {dur}",
+                body,
+                expanded=True,
+                row_bg=_BG_SUDO_ROW,
+                border_color=_RED,
+            )
 
         if is_error:
             body = [self._c(_RED, self._redact(ln)) for ln in (result_text or "error").splitlines()]
@@ -513,6 +674,13 @@ class TerminalActivityLogger:
         if tool_name == "move_or_rename":
             dst = str(a.get("destination_path") or "").strip().lstrip("/")
             return TuiEvent(eid, ts, "Move  ", _YELLOW, f"→ {dst}", file_lbl, abs_path, dur)
+        if "__" in tool_name:
+            srv, orig = tool_name.split("__", 1)
+            raw_lines = (result_text or "").splitlines()
+            body = [_highlight_code(self._redact(ln), color=self._color) for ln in raw_lines[:200]]
+            if len(raw_lines) > 200:
+                body.append(self._c(_GRAY, f"  … (+{len(raw_lines) - 200} more lines)"))
+            return TuiEvent(eid, ts, "MCP   ", _CYAN + _BOLD, f"{srv}::{orig}", file_lbl, abs_path, f"{len(raw_lines)}L  {dur}", body)
         return TuiEvent(eid, ts, "Tool  ", _CYAN, tool_name, file_lbl, abs_path, dur)
 
     def log_tool_call(

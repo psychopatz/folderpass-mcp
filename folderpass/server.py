@@ -18,6 +18,8 @@ from . import DEFAULT_PROTOCOL_VERSION, SERVER_NAME, __version__
 from .audit import AuditLogger
 from .config import ServerSettings, WorkspaceConfigLoader
 from .console import TerminalActivityLogger
+from .elevation import NativeElevator
+from .mcp_bridge import McpBridge, parse_mcp_servers_from_file
 from .oauth import OAuthStore, validate_redirect_uri
 from .redactor import SecretRedactor
 from .snapshots import SnapshotStore
@@ -112,13 +114,22 @@ class FolderPassContext:
             state_dir=settings.state_dir,
             ephemeral=settings.ephemeral_tokens,
         )
+        self.mcp_bridge = McpBridge(parse_mcp_servers_from_file(settings.config_path))
+        self.elevator = NativeElevator(
+            approval_timeout_sec=settings.sudo_approval_timeout,
+            deny_cooldown_sec=settings.sudo_deny_cooldown,
+        )
         self.tools = ToolRegistry(
             config_loader=self.config_loader,
             redactor=self.redactor,
             snapshots=self.snapshots,
             audit=self.audit,
             allow_unsafe=settings.allow_unsafe,
+            allow_sudo=settings.allow_sudo,
+            elevator=self.elevator,
+            on_sudo_pending=self.console.log_sudo_pending,
             trust_tools=settings.trust_tools,
+            mcp_bridge=self.mcp_bridge,
         )
 
 
@@ -352,6 +363,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                         for alias in sorted(workspaces)
                     ],
                     "safe_mode": self.ctx.settings.safe_mode,
+                    "sudo_elevation": self.ctx.settings.allow_sudo,
                     "secret_redaction": self.ctx.settings.redact_secrets,
                     "snapshots": self.ctx.settings.enable_snapshots,
                 },
@@ -440,6 +452,8 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             if self.ctx.settings.safe_mode
             else "Full Mode (includes delete / download / shell)"
         )
+        if self.ctx.settings.allow_sudo:
+            mode_label += " + Native Sudo Elevation (desktop popup required)"
         page = f"""<!doctype html>
 <html lang="en">
 <head>

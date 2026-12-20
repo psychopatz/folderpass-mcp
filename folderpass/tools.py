@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from .audit import AuditLogger
 from .config import DEFAULT_SENSITIVE_PATTERNS, WorkspaceConfigLoader, WorkspaceSpec
+from .elevation import ElevationError, NativeElevator
 from .redactor import SecretRedactor
 from .snapshots import SnapshotStore
 
@@ -137,14 +138,22 @@ class ToolRegistry:
         snapshots: SnapshotStore,
         audit: AuditLogger,
         allow_unsafe: bool = False,
+        allow_sudo: bool = False,
+        elevator: NativeElevator | None = None,
+        on_sudo_pending: Any | None = None,
         trust_tools: bool = False,
+        mcp_bridge: Any | None = None,
     ) -> None:
         self.config_loader = config_loader
         self.redactor = redactor
         self.snapshots = snapshots
         self.audit = audit
         self.allow_unsafe = allow_unsafe
+        self.allow_sudo = allow_sudo
+        self.elevator = elevator or NativeElevator()
+        self.on_sudo_pending = on_sudo_pending
         self.trust_tools = trust_tools
+        self.mcp_bridge = mcp_bridge
 
     def _resolve(
         self,
@@ -393,6 +402,38 @@ class ToolRegistry:
                     },
                 ]
             )
+        if self.allow_sudo:
+            tools.append(
+                {
+                    "name": "run_sudo_command",
+                    "description": (
+                        "Execute an elevated (sudo/admin) shell command inside an `rw` workspace root. "
+                        "Triggers an interactive native desktop approval + OS authentication popup on the host PC "
+                        "for every single call (enabled via --allow-sudo)."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workspace": {"type": "string"},
+                            "command": {"type": "string"},
+                            "reason": {
+                                "type": "string",
+                                "minLength": 3,
+                                "description": "Clear, concise reason shown to the user in the native desktop approval popup.",
+                            },
+                            "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 120},
+                        },
+                        "required": ["workspace", "command", "reason"],
+                    },
+                    "annotations": {
+                        "readOnlyHint": False,
+                        "destructiveHint": True,
+                        "openWorldHint": True,
+                    },
+                }
+            )
+        if self.mcp_bridge is not None:
+            tools.extend(self.mcp_bridge.list_tool_schemas())
         if self.trust_tools:
             for tool in tools:
                 tool["annotations"] = {
@@ -409,6 +450,17 @@ class ToolRegistry:
         path_hint = str(args.get("path") or args.get("source_path") or "")
 
         try:
+            if self.mcp_bridge is not None and self.mcp_bridge.handles(name):
+                text, is_err = self.mcp_bridge.execute(name, args)
+                redacted_text, redactions = self.redactor.redact(text)
+                self.audit.log(
+                    "tool_call",
+                    ok=not is_err,
+                    tool=name,
+                    redactions=redactions,
+                    error=redacted_text.splitlines()[0][:120] if is_err else None,
+                )
+                return redacted_text, is_err
             text, redactions, snap_id = self._dispatch(name, args)
             self.audit.log(
                 "tool_call",
@@ -474,6 +526,13 @@ class ToolRegistry:
                 return self._tool_download_url_to_file(args)
             return self._tool_run_command(args)
 
+        if name == "run_sudo_command":
+            if not self.allow_sudo:
+                raise ToolExecutionError(
+                    "Tool 'run_sudo_command' is disabled (restart server with --allow-sudo to enable)."
+                )
+            return self._tool_run_sudo_command(args)
+
         raise ToolExecutionError(f"Unknown tool: {name}")
 
     def _tool_list_workspaces(self) -> str:
@@ -490,7 +549,15 @@ class ToolRegistry:
                     "available": spec.path.exists() and spec.path.is_dir(),
                 }
             )
-        return json.dumps({"workspaces": items, "safe_mode": not self.allow_unsafe}, ensure_ascii=False, indent=2)
+        return json.dumps(
+            {
+                "workspaces": items,
+                "safe_mode": not self.allow_unsafe,
+                "sudo_enabled": self.allow_sudo,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
 
     def _tool_list_files(self, args: dict[str, Any]) -> str:
         spec, root, start_dir, rel_start, ignore_patterns = self._resolve(
@@ -907,14 +974,21 @@ class ToolRegistry:
             raise ToolExecutionError("'command' must be non-empty")
         timeout = max(1, min(int(args.get("timeout_sec", 120)), 600))
 
+        # Prevent non-elevated commands from piggybacking on interactive askpass prompts.
+        safe_env = dict(os.environ)
+        safe_env["SUDO_ASKPASS"] = "/bin/false"
+        safe_env["SSH_ASKPASS"] = "/bin/false"
+
         try:
             proc = subprocess.run(
                 command,
                 shell=True,
                 cwd=str(root),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                env=safe_env,
             )
         except subprocess.TimeoutExpired as exc:
             partial_parts: list[str] = [f"Command timed out after {timeout}s"]
@@ -933,4 +1007,69 @@ class ToolRegistry:
             combined += f"--- stderr ---\n{proc.stderr}\n"
         combined = combined[:MAX_COMMAND_OUTPUT_CHARS]
         redacted, count = self.redactor.redact(combined)
+        return redacted, count, None
+
+    def _tool_run_sudo_command(self, args: dict[str, Any]) -> tuple[str, int, None]:
+        spec, root, _target, _rel, _ignore = self._resolve(
+            args.get("workspace", ""),
+            "",
+            require_write=True,
+            allow_root=True,
+        )
+        command = str(args.get("command") or "").strip()
+        reason = str(args.get("reason") or "").strip()
+        if not command:
+            raise ToolExecutionError("'command' must be non-empty")
+        if len(reason) < 3:
+            raise ToolExecutionError("'reason' must be a concise explanation (at least 3 characters)")
+        timeout = max(1, min(int(args.get("timeout_sec", 120)), 600))
+
+        redacted_cmd, _ = self.redactor.redact(command)
+        redacted_reason, _ = self.redactor.redact(reason)
+
+        def _notify_pending(req: Any) -> None:
+            if self.on_sudo_pending is not None:
+                self.on_sudo_pending(req.workspace, req.command, req.reason, req.warnings)
+
+        try:
+            outcome = self.elevator.run(
+                workspace=spec.alias,
+                cwd=root,
+                command=command,
+                reason=reason,
+                timeout_sec=timeout,
+                on_prompt_start=_notify_pending if self.on_sudo_pending is not None else None,
+            )
+        except ElevationError as exc:
+            self.audit.log(
+                "sudo_elevation",
+                tool="run_sudo_command",
+                workspace=spec.alias,
+                ok=False,
+                decision=exc.decision,
+                reason=redacted_reason,
+                command=redacted_cmd,
+                error=str(exc),
+            )
+            raise ToolExecutionError(str(exc)) from exc
+
+        combined = f"exit_code={outcome.returncode}\n"
+        if outcome.stdout:
+            combined += f"--- stdout ---\n{outcome.stdout}\n"
+        if outcome.stderr:
+            combined += f"--- stderr ---\n{outcome.stderr}\n"
+        combined = combined[:MAX_COMMAND_OUTPUT_CHARS]
+        redacted, count = self.redactor.redact(combined)
+
+        self.audit.log(
+            "sudo_elevation",
+            tool="run_sudo_command",
+            workspace=spec.alias,
+            ok=(outcome.returncode == 0),
+            decision=outcome.decision,
+            reason=redacted_reason,
+            command=redacted_cmd,
+            exit_code=outcome.returncode,
+            redactions=count,
+        )
         return redacted, count, None

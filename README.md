@@ -143,6 +143,7 @@ Pick one tunnel in a second terminal:
 | **Inspect & Search** | `list_workspaces`, `list_files`, `read_file`, `search_text`, `list_snapshots` | No (`ro` & `rw`) | Yes |
 | **Edit** | `create_directory`, `write_file`, `replace_in_file`, `move_or_rename`, `write_binary_file` | Yes | Yes |
 | **High-Risk (`--allow-unsafe`)** | `delete_path`, `download_url_to_file`, `run_command` | Yes | **No** (hidden & rejected unless `--allow-unsafe`) |
+| **Elevated (`--allow-sudo`)** | `run_sudo_command` | Yes | **No** (requires `--allow-sudo` + native desktop approval & OS auth popup per call) |
 
 ---
 
@@ -152,6 +153,7 @@ Pick one tunnel in a second terminal:
 - **OAuth 2.1 + PKCE S256 + PIN lockout**: 5 wrong PIN attempts trigger a 5-minute cooldown; tokens are stored with `0600` permissions bound to `sha256(pin)` so rotating the PIN immediately invalidates every active session. Pass `--ephemeral-tokens` for RAM-only sessions.
 - **Strict path sandboxing**: Every path is `resolve()`-checked via `is_relative_to(workspace_root)` to defeat `../` traversal and symlink escapes. Default sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `.ssh/**`, `.aws/**`, `.git/config`) are blocked across listings, reads, writes, and searches.
 - **SSRF guard**: When `--allow-unsafe` is enabled, `download_url_to_file` resolves DNS targets and blocks private, loopback, link-local (`169.254.x`), and reserved IP ranges across redirects.
+- **Native out-of-band privilege elevation (`--allow-sudo`)**: `run_sudo_command` fails closed without a graphical session, blocks catastrophic commands, enforces single-flight locking + deny cooldown, and requires a two-step desktop review (dark GTK3/GtkSourceView script dialog with automatic `zenity`/`kdialog` fallback and **Deny** focused by default) followed by one-shot OS authentication (`pkexec` on Linux, `osascript` admin prompt on macOS, UAC on Windows). Because the native desktop popup and OS password prompt cannot be bypassed by remote clients, `--trust-tools` skips redundant web-chat confirmation cards while keeping full desktop enforcement. Passwords never pass through the LLM, MCP payloads, Python, or audit logs.
 
 ---
 
@@ -161,8 +163,9 @@ Pick one tunnel in a second terminal:
 folderpass init   [--output workspaces.json] [--workspace alias=/path[:ro|rw]] [--force]
 folderpass serve  [--config workspaces.json] [--host 127.0.0.1] [--port 8787]
                   [--pin PIN] [--public-url URL] [--state-dir DIR]
-                  [--ephemeral-tokens] [--allow-unsafe] [--trust-tools]
-                  [--tui] [--verbose-http] [--no-redact]
+                  [--ephemeral-tokens] [--allow-unsafe] [--allow-sudo]
+                  [--sudo-approval-timeout 60] [--sudo-deny-cooldown 20]
+                  [--trust-tools] [--tui] [--verbose-http] [--no-redact]
                   [--no-snapshots] [--show-paths-on-auth]
 folderpass doctor [--config workspaces.json] [--host 127.0.0.1] [--port 8787] [--public-url URL]
 folderpass undo   [--list | --latest | <snapshot_id>] [--config workspaces.json] [--state-dir DIR]

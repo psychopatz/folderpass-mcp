@@ -25,6 +25,7 @@ from .config import (
     resolve_public_url,
     resolve_state_dir,
 )
+from .elevation import NativeElevator
 from .server import FolderPassContext, FolderPassHTTPServer, decode_chunked_stream
 from .snapshots import SnapshotError, SnapshotStore
 
@@ -91,6 +92,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         public_url=public_url,
         state_dir=state_dir,
         allow_unsafe=bool(args.allow_unsafe),
+        allow_sudo=bool(args.allow_sudo),
+        sudo_approval_timeout=int(args.sudo_approval_timeout),
+        sudo_deny_cooldown=int(args.sudo_deny_cooldown),
         redact_secrets=not bool(args.no_redact),
         enable_snapshots=not bool(args.no_snapshots),
         max_snapshots=int(args.max_snapshots),
@@ -132,6 +136,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            ctx.mcp_bridge.close_all()
             server.shutdown()
             server.server_close()
         return 0
@@ -139,6 +144,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print(f"{SERVER_NAME} v{__version__} listening on {listen_base}/mcp", flush=True)
     print(f"Public base URL : {ext_base}/mcp", flush=True)
     print(f"Mode            : {'safe-by-default' if settings.safe_mode else 'FULL (--allow-unsafe)'}", flush=True)
+    print(
+        f"Sudo elevation  : {'enabled (native desktop approval + OS auth)' if settings.allow_sudo else 'disabled'}",
+        flush=True,
+    )
     print(f"Secret Shield   : {'enabled' if settings.redact_secrets else 'disabled'}", flush=True)
     print(f"Snapshots       : {'enabled' if settings.enable_snapshots else 'disabled'}", flush=True)
     print(f"Token store     : {'ephemeral (RAM)' if settings.ephemeral_tokens else str(state_dir / 'tokens.json')}", flush=True)
@@ -160,6 +169,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\nShutting down FolderPass MCP server.", flush=True)
     finally:
+        ctx.mcp_bridge.close_all()
         server.server_close()
     return 0
 
@@ -225,6 +235,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print("[FAIL] Chunked Transfer-Encoding decoder self-test")
         all_ok = False
+
+    elev_ok, elev_msg = NativeElevator().check_environment()
+    print(f"[{'PASS' if elev_ok else 'INFO'}] Native sudo elevation: {elev_msg}")
 
     cfg_path, cli_ws = _build_workspaces_map(args)
     loader = WorkspaceConfigLoader(config_path=cfg_path, static_workspaces=cli_ws)
@@ -299,10 +312,20 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         print(f"No audit events recorded in {state_dir / 'audit.jsonl'}")
         return 0
     for rec in records:
-        status = "OK" if rec.get("ok") else "ERR"
+        if rec.get("event") == "sudo_elevation":
+            dec = str(rec.get("decision") or ("approved" if rec.get("ok") else "error")).upper()
+            status = f"SUDO:{dec}"
+        else:
+            status = "OK" if rec.get("ok") else "ERR"
         tool = rec.get("tool") or rec.get("event")
-        target = f"{rec['workspace']}:{rec['path']}" if rec.get("workspace") else ""
+        target = f"{rec['workspace']}:{rec['path']}" if rec.get("workspace") and rec.get("path") else (f"{rec['workspace']} #" if rec.get("event") == "sudo_elevation" and rec.get("workspace") else (f"{rec['workspace']}:" if rec.get("workspace") else ""))
         extra = ""
+        if rec.get("command"):
+            extra += f" cmd={rec['command']!r}"
+        if rec.get("exit_code") is not None:
+            extra += f" exit={rec['exit_code']}"
+        if rec.get("reason"):
+            extra += f" reason={rec['reason']!r}"
         if rec.get("redactions"):
             extra += f" redacted={rec['redactions']}"
         if rec.get("snapshot_id"):
@@ -337,6 +360,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--state-dir", default=None, help="Directory for snapshots, audit log, and tokens")
     p_serve.add_argument("--ephemeral-tokens", action="store_true", help="Keep OAuth tokens in RAM only")
     p_serve.add_argument("--allow-unsafe", action="store_true", help="Enable delete_path, download_url_to_file, run_command")
+    p_serve.add_argument(
+        "--allow-sudo",
+        action="store_true",
+        help="Enable run_sudo_command (requires interactive native desktop approval + OS auth popup for every call)",
+    )
+    p_serve.add_argument(
+        "--sudo-approval-timeout",
+        type=int,
+        default=60,
+        help="Seconds before desktop sudo approval dialog auto-denies (default: 60)",
+    )
+    p_serve.add_argument(
+        "--sudo-deny-cooldown",
+        type=int,
+        default=20,
+        help="Cooldown seconds after a denied/cancelled sudo prompt (default: 20)",
+    )
     p_serve.add_argument("--no-redact", action="store_true", help="Disable outbound Secret Shield redaction")
     p_serve.add_argument("--no-snapshots", action="store_true", help="Disable pre-edit shadow snapshots")
     p_serve.add_argument("--verbose-http", action="store_true", help="Also print routine /mcp HTTP request lines")

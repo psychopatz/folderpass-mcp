@@ -72,6 +72,9 @@ class ServerSettings:
     public_url: str = ""
     state_dir: Path = field(default_factory=lambda: Path.home() / ".local" / "state" / "folderpass")
     allow_unsafe: bool = False
+    allow_sudo: bool = False
+    sudo_approval_timeout: int = 60
+    sudo_deny_cooldown: int = 20
     redact_secrets: bool = True
     enable_snapshots: bool = True
     max_snapshots: int = 200
@@ -176,6 +179,8 @@ def parse_workspaces_payload(payload: Any) -> tuple[dict[str, WorkspaceSpec], tu
     parsed: dict[str, WorkspaceSpec] = {}
     for raw_alias, value in entries.items():
         if raw_alias == "ignore" and isinstance(value, list) and "workspaces" not in payload:
+            continue
+        if raw_alias == "mcpServers" and isinstance(value, Mapping):
             continue
         alias = str(raw_alias).strip()
         if not ALIAS_RE.match(alias):
