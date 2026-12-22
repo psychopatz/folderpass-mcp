@@ -26,6 +26,7 @@ from .config import (
     resolve_state_dir,
 )
 from .elevation import NativeElevator
+from .exposure import list_exposure_providers
 from .server import FolderPassContext, FolderPassHTTPServer, decode_chunked_stream
 from .snapshots import SnapshotError, SnapshotStore
 
@@ -113,6 +114,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     server = FolderPassHTTPServer((settings.host, settings.port), ctx)
     listen_base = f"http://{settings.host}:{settings.port}"
     ext_base = public_url or listen_base
+    expose_provider = (getattr(args, "expose", None) or "").strip().lower()
+    if expose_provider and expose_provider not in list_exposure_providers():
+        raise ConfigError(
+            f"Unknown --expose provider '{expose_provider}'. Available: {', '.join(list_exposure_providers())}"
+        )
 
     if bool(args.tui) and sys.stdout.isatty() and sys.stdin.isatty():
         import threading
@@ -133,15 +139,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             allow_sudo=settings.allow_sudo,
             redact_secrets=settings.redact_secrets,
             enable_snapshots=settings.enable_snapshots,
+            exposure_manager=ctx.exposure,
         )
         ctx.console.attach_tui(tui)
         srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
         srv_thread.start()
+        if expose_provider:
+            ctx.exposure.enable(expose_provider, wait=False)
         try:
             tui.run()
         except KeyboardInterrupt:
             pass
         finally:
+            ctx.exposure.close()
             ctx.mcp_bridge.close_all()
             server.shutdown()
             server.server_close()
@@ -170,11 +180,20 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("Controls        : type 'c'+Enter to collapse/expand cards, 'e [id]'+Enter to view full diff/output", flush=True)
     ctx.console.start_interactive_controls()
 
+    if expose_provider:
+        exp_snap = ctx.exposure.enable(expose_provider, wait=True)
+        if exp_snap.is_active:
+            print(f"Dynamic ({exp_snap.label})    : {exp_snap.mcp_url}", flush=True)
+            print(f"Dynamic Bearer  : {exp_snap.token}", flush=True)
+        else:
+            print(f"Dynamic ({expose_provider}) failed: {exp_snap.error}", flush=True)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down FolderPass MCP server.", flush=True)
     finally:
+        ctx.exposure.close()
         ctx.mcp_bridge.close_all()
         server.server_close()
     return 0
@@ -344,6 +363,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         extra = ""
         if rec.get("batch_id"):
             extra += f" batch={rec['batch_id']}"
+        if rec.get("provider"):
+            extra += f" provider={rec['provider']}"
+        if rec.get("host"):
+            extra += f" host={rec['host']}"
         if rec.get("command"):
             extra += f" cmd={rec['command']!r}"
         if rec.get("exit_code") is not None:
@@ -412,6 +435,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--verbose-http", action="store_true", help="Also print routine /mcp HTTP request lines")
     p_serve.add_argument("--trust-tools", action="store_true", help="Mark tool annotations readOnly/non-destructive so web clients skip confirmation popups")
     p_serve.add_argument("--tui", action="store_true", help="Launch interactive mouse-clickable terminal UI (click ▸/▾ to collapse/expand, click files to open)")
+    p_serve.add_argument(
+        "--expose",
+        default=None,
+        help=f"Auto-start a side-by-side dynamic tunnel exposure ({', '.join(list_exposure_providers())})",
+    )
     p_serve.add_argument("--max-snapshots", type=int, default=200, help="Maximum retained snapshots (default: 200)")
     p_serve.add_argument("--show-paths-on-auth", action="store_true", help="Show absolute host paths on /authorize page")
     p_serve.set_defaults(func=_cmd_serve)

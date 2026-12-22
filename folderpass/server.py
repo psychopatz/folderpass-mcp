@@ -19,8 +19,9 @@ from .audit import AuditLogger
 from .config import ServerSettings, WorkspaceConfigLoader
 from .console import TerminalActivityLogger
 from .elevation import NativeElevator
+from .exposure import ExposureManager
 from .mcp_bridge import McpBridge, parse_mcp_servers_from_file
-from .oauth import OAuthStore, validate_redirect_uri
+from .oauth import OAuthStore, normalize_host, validate_redirect_uri
 from .redactor import SecretRedactor
 from .snapshots import SnapshotStore
 from .tools import ToolRegistry
@@ -114,6 +115,11 @@ class FolderPassContext:
             state_dir=settings.state_dir,
             ephemeral=settings.ephemeral_tokens,
         )
+        self.exposure = ExposureManager(
+            local_url=f"http://{settings.host}:{settings.port}",
+            oauth_store=self.oauth,
+            audit_logger=self.audit,
+        )
         self.mcp_bridge = McpBridge(parse_mcp_servers_from_file(settings.config_path))
         self.elevator = NativeElevator(
             approval_timeout_sec=settings.sudo_approval_timeout,
@@ -173,11 +179,17 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         self._logged_tool_call = False
         self.ctx.console.log_http(method, clean_path, status)
 
+    def _request_host(self) -> str:
+        raw_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+        return raw_host.split(",", 1)[0].strip().replace("\r", "").replace("\n", "")
+
     def _base_url(self) -> str:
+        host = self._request_host()
+        norm_host = normalize_host(host)
+        if norm_host and norm_host in self.ctx.exposure.active_hosts():
+            return f"https://{norm_host}"
         if self.ctx.settings.public_url:
             return self.ctx.settings.public_url
-        raw_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
-        host = raw_host.split(",", 1)[0].strip().replace("\r", "").replace("\n", "")
         if not host:
             host = f"{self.ctx.settings.host}:{self.ctx.settings.port}"
         proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
@@ -257,7 +269,10 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _check_bearer(self) -> bool:
-        return self.ctx.oauth.is_valid_bearer(self.headers.get("Authorization", ""))
+        return self.ctx.oauth.is_valid_bearer(
+            self.headers.get("Authorization", ""),
+            request_host=self._request_host(),
+        )
 
     def _read_body(self) -> bytes:
         te_values = self.headers.get_all("Transfer-Encoding") or []
@@ -353,6 +368,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/":
             workspaces = self.ctx.config_loader.get_workspaces()
+            exp_snap = self.ctx.exposure.snapshot()
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -367,6 +383,10 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                     "sudo_elevation": self.ctx.settings.allow_sudo,
                     "secret_redaction": self.ctx.settings.redact_secrets,
                     "snapshots": self.ctx.settings.enable_snapshots,
+                    "dynamic_exposure": {
+                        "provider": exp_snap.provider,
+                        "state": exp_snap.state,
+                    },
                 },
             )
             return

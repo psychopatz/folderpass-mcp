@@ -15,6 +15,21 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 
+def normalize_host(raw: str) -> str:
+    """Normalize a Host / X-Forwarded-Host header value to lowercase hostname without port."""
+    if not isinstance(raw, str):
+        return ""
+    first = raw.split(",", 1)[0].strip().replace("\r", "").replace("\n", "")
+    if not first:
+        return ""
+    if first.startswith("["):
+        end = first.find("]")
+        return first[1:end].strip().lower() if end > 0 else first.lower()
+    if ":" in first:
+        return first.split(":", 1)[0].strip().lower()
+    return first.lower()
+
+
 def validate_redirect_uri(uri: str) -> bool:
     """Strictly allow only http/https redirect URIs with a host and no control chars."""
     if not isinstance(uri, str):
@@ -74,6 +89,8 @@ class OAuthStore:
         self._auth_codes: dict[str, dict[str, Any]] = {}
         self._access_tokens: dict[str, dict[str, Any]] = {}
         self._refresh_tokens: dict[str, dict[str, Any]] = {}
+        # RAM-only dynamic exposure Bearer tokens (never persisted to tokens.json).
+        self._ephemeral_tokens: dict[str, dict[str, Any]] = {}
         self._pin_failures = 0
         self._locked_until = 0.0
 
@@ -319,8 +336,33 @@ class OAuthStore:
                 "scope": scope,
             }, ""
 
-    def is_valid_bearer(self, auth_header: str) -> bool:
-        """Check whether an HTTP Authorization header carries an active Bearer token."""
+    def mint_ephemeral_token(self, *, allowed_host: str = "", label: str = "exposure") -> str:
+        """Mint a 256-bit RAM-only Bearer token optionally bound to a single ingress hostname."""
+        token = "fp_exp_" + secrets.token_urlsafe(32)
+        with self._lock:
+            self._ephemeral_tokens[token] = {
+                "allowed_host": normalize_host(allowed_host),
+                "label": str(label or "exposure"),
+                "created_at": self._now(),
+            }
+        return token
+
+    def revoke_ephemeral_token(self, token: str) -> bool:
+        """Immediately revoke an in-memory ephemeral Bearer token."""
+        if not token:
+            return False
+        with self._lock:
+            return self._ephemeral_tokens.pop(token, None) is not None
+
+    def revoke_all_ephemeral_tokens(self) -> int:
+        """Immediately revoke every in-memory ephemeral Bearer token."""
+        with self._lock:
+            count = len(self._ephemeral_tokens)
+            self._ephemeral_tokens.clear()
+            return count
+
+    def is_valid_bearer(self, auth_header: str, *, request_host: str = "") -> bool:
+        """Check whether an HTTP Authorization header carries an active OAuth or host-bound ephemeral token."""
         if not auth_header:
             return False
         parts = auth_header.strip().split(None, 1)
@@ -331,12 +373,20 @@ class OAuthStore:
             return False
 
         now = self._now()
+        norm_req_host = normalize_host(request_host)
         with self._lock:
             info = self._access_tokens.get(token)
-            if not info:
-                return False
-            if float(info.get("expires_at", 0)) < now:
-                self._access_tokens.pop(token, None)
-                self._save_locked()
-                return False
-            return True
+            if info:
+                if float(info.get("expires_at", 0)) < now:
+                    self._access_tokens.pop(token, None)
+                    self._save_locked()
+                    return False
+                return True
+
+            for candidate, meta in self._ephemeral_tokens.items():
+                if secrets.compare_digest(token, candidate):
+                    allowed = str(meta.get("allowed_host") or "")
+                    if allowed and norm_req_host != allowed:
+                        return False
+                    return True
+            return False

@@ -38,6 +38,8 @@ class AuditLogger:
         media_kind: str = "",
         block_count: int = 0,
         payload_bytes: int = 0,
+        provider: str = "",
+        host: str = "",
     ) -> None:
         record: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -60,6 +62,10 @@ class AuditLogger:
             record["block_count"] = int(block_count)
         if payload_bytes:
             record["payload_bytes"] = int(payload_bytes)
+        if provider:
+            record["provider"] = provider[:64]
+        if host:
+            record["host"] = host[:255]
         if decision:
             record["decision"] = decision
         if reason:
