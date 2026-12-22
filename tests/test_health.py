@@ -261,12 +261,14 @@ class CleanFeedAndFooterIntegrationTests(unittest.TestCase):
         self.tui._process_input("\033")
         self.assertFalse(self.tui._show_health)
 
-        # 6) Narrow terminal visually strips https:// on dedicated Row 2 URL bar while click-to-copy copies full https:// URL
+        # 6) Narrow terminal visually strips https:// inside the banner overlay while click-to-copy copies full https:// URL
+        self.tui._process_input("b")
         frame_narrow = _strip_ansi(self.tui._render_frame(74, 24))
         self.assertIn("very-long-tunnel", frame_narrow)
-        url_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "copy_url")
+        url_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "copy_url")
         self.tui._handle_click(0, url_hit[1], url_hit[0], is_press=True)
         self.assertEqual(self.copied[-1], "https://very-long-tunnel-subdomain-name.tunnel.example/mcp")
+        self.tui._process_input("\033")
 
         # 7) GET / exposes secret-free health JSON
         st_root, _, raw_root = self._request("GET", "/")

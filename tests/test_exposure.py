@@ -660,25 +660,27 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.fail(f"Timed out waiting for {provider} active (current={self.manager.snapshot(provider)})")
 
     def test_banner_and_header_support_ngrok_cloudflare_local_and_setup_autorun_drawer(self) -> None:
-        # Initially all OFF: Row 1 has FolderPass + PIN + quick pills (ZERO cramped URLs)
-        frame_off = _strip_ansi(self.tui._render_frame(120, 26))
+        # Initially all OFF: streamlined Row 1 (zero +Provider pills, zero cramped URLs); banner shows icon ▶ controls
+        frame_off = _strip_ansi(self.tui._render_frame(110, 26))
         self.assertIn("ngrok", frame_off)
         self.assertIn("Cloudflare", frame_off)
         self.assertIn("Local/LAN", frame_off)
-        self.assertIn("+ngrok", frame_off)
-        self.assertIn("+Cloudflare", frame_off)
-        self.assertIn("+Local/LAN", frame_off)
+        self.assertIn("▶", frame_off)
+        self.assertNotIn("Enable & Copy", frame_off)
+        self.assertNotIn("Copy URL", frame_off)
+        self.assertNotIn("+Cloudflare", frame_off)
+        self.assertNotIn("+Local/LAN", frame_off)
 
         # Autorun starts ngrok cleanly WITHOUT clobbering the user's clipboard
         self.manager.start_autorun(wait=True)
         self.assertEqual(self.copied, [])
-        frame_ng = _strip_ansi(self.tui._render_frame(90, 26))
+        frame_ng = _strip_ansi(self.tui._render_frame(110, 26))
         self.assertIn("ngrok", frame_ng)
         self.assertIn("https://swiss-hub.ngrok-free.dev/mcp", frame_ng)
         self.assertIn("★", frame_ng)
 
-        # Click banner Enable & Copy for Local/LAN -> lands on Row 3 (under ngrok Row 2)
-        loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 2 and h[3] == "expose_enable:local")
+        # Click icon ▶ inside banner for Local/LAN
+        loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable:local")
         self.tui._handle_click(0, loc_banner_hit[1], loc_banner_hit[0], is_press=True)
         self._wait_active("local")
 
@@ -686,69 +688,70 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.assertEqual(self.copied[-1], loc1.mcp_url)
         self.assertIn("192.168.50.10:8787", loc1.mcp_url)
 
-        # Local/LAN Row 3 renders FULL visible URL + ★/☆ autorun star + ↻ + ✕ (omits Key chip)
-        frame_loc = _strip_ansi(self.tui._render_frame(120, 26))
+        # Banner renders FULL visible Local/LAN URL + ★/☆ autorun star + ↻ + ✕ (omits Key chip)
+        frame_loc = _strip_ansi(self.tui._render_frame(110, 26))
         self.assertIn(loc1.mcp_url, frame_loc)
         self.assertIn(loc1.token, frame_loc)
         self.assertNotIn("••••••••/mcp", frame_loc)
-        row3_actions = {h[3] for h in self.tui._action_hitmap if h[0] == 3}
+        loc_actions = {h[3] for h in self.tui._action_hitmap if h[3].endswith(":local")}
         self.assertEqual(
-            row3_actions,
+            loc_actions,
             {"expose_copy_url:local", "expose_autorun:local", "expose_rotate:local", "expose_revoke:local"},
         )
 
-        # Toggle autorun star on Local/LAN right from Row 3 -> persists to settings.json
-        star_hit = next(h for h in self.tui._action_hitmap if h[0] == 3 and h[3] == "expose_autorun:local")
+        # Toggle autorun star on Local/LAN right inside the banner -> persists to settings.json
+        star_hit = next(h for h in self.tui._action_hitmap if h[3] == "expose_autorun:local")
         self.tui._handle_click(0, star_hit[1], star_hit[0], is_press=True)
         self.assertTrue(self.manager.is_autorun("local"))
 
-        # Enable Cloudflare simultaneously via Row 1 +Cloudflare pill
-        cf_pill = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[3] == "expose_enable:cloudflare")
-        self.tui._handle_click(0, cf_pill[1], cf_pill[0], is_press=True)
+        # Enable Cloudflare via icon ▶ inside banner
+        cf_hit = next(h for h in self.tui._action_hitmap if h[3] == "expose_enable:cloudflare")
+        self.tui._handle_click(0, cf_hit[1], cf_hit[0], is_press=True)
         self._wait_active("cloudflare")
 
         cf1 = self.manager.snapshot("cloudflare")
         self.assertEqual(self.copied[-1], cf1.mcp_url)
 
-        # All 3 active: Row 2 ngrok, Row 3 Cloudflare (with Key), Row 4 Local/LAN -> first event lands on Row 5!
+        # Push an event -> logs take full vertical area starting cleanly on Row 2 (zero redundant top bars!)
         ev = TuiEvent(1, "18:00:00", "Read  ", "\033[36m", "ok", body_lines=["line1"], expanded=False)
         self.tui.push_event(ev)
-        frame_all = _strip_ansi(self.tui._render_frame(120, 26))
-        self.assertIn(cf1.mcp_url, frame_all)
-        self.assertIn("Key: ••••••••", frame_all)
-        self.assertNotIn(cf1.token, frame_all)
-        self.assertIn(loc1.token, frame_all)
-        self.assertIn(5, self.tui._row_hitmap)
-        self.assertIs(self.tui._row_hitmap[5][0], ev)
+        self.assertFalse(self.tui._showing_banner())
+        self.tui._render_frame(110, 26)
+        self.assertIn(2, self.tui._row_hitmap)
+        self.assertIs(self.tui._row_hitmap[2][0], ev)
 
-        # Press [s] to open Endpoints & Startup Autorun drawer and toggle ngrok autorun OFF
-        self.tui._process_input("s")
-        frame_setup = _strip_ansi(self.tui._render_frame(120, 26))
-        self.assertIn("Endpoints & Startup Autorun", frame_setup)
-        self.assertIn("Auto: ON", frame_setup)
-        ng_auto_drawer = next(h for h in self.tui._action_hitmap if h[0] > 4 and h[3] == "expose_autorun:ngrok")
-        self.tui._handle_click(0, ng_auto_drawer[1], ng_auto_drawer[0], is_press=True)
+        # Click FolderPass on Row 1 to overlay the banner over logs -> all 3 URLs & icon controls appear
+        brand_hit = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[1] == 1 and h[3] == "toggle_banner")
+        self.tui._handle_click(0, brand_hit[1], brand_hit[0], is_press=True)
+        self.assertTrue(self.tui._showing_banner())
+        frame_overlay = _strip_ansi(self.tui._render_frame(110, 26))
+        self.assertIn(cf1.mcp_url, frame_overlay)
+        self.assertIn("Key", frame_overlay)
+        self.assertNotIn(cf1.token, frame_overlay)
+        self.assertIn(loc1.token, frame_overlay)
+
+        # Toggle ngrok autorun OFF inside the overlay
+        ng_auto = next(h for h in self.tui._action_hitmap if h[3] == "expose_autorun:ngrok")
+        self.tui._handle_click(0, ng_auto[1], ng_auto[0], is_press=True)
         self.assertFalse(self.manager.is_autorun("ngrok"))
-        self.tui._process_input("\033")
-        self.assertFalse(self.tui._show_setup)
 
-        # Click Cloudflare Key chip (Row 3) -> copies Cloudflare Bearer token
-        self.tui._render_frame(120, 26)
-        key_hit = next(h for h in self.tui._action_hitmap if h[0] == 3 and h[3] == "expose_copy_key:cloudflare")
+        # Click Cloudflare Key chip inside the overlay -> copies Cloudflare Bearer token
+        self.tui._render_frame(110, 26)
+        key_hit = next(h for h in self.tui._action_hitmap if h[3] == "expose_copy_key:cloudflare")
         self.tui._handle_click(0, key_hit[1], key_hit[0], is_press=True)
         self.assertEqual(self.copied[-1], cf1.token)
 
-        # Rotate Local (Row 4) -> generates new token + auto-copies new Local URL
-        rot_loc = next(h for h in self.tui._action_hitmap if h[0] == 4 and h[3] == "expose_rotate:local")
+        # Rotate Local inside the overlay -> generates new token + auto-copies new Local URL
+        rot_loc = next(h for h in self.tui._action_hitmap if h[3] == "expose_rotate:local")
         self.tui._handle_click(0, rot_loc[1], rot_loc[0], is_press=True)
         self._wait_active("local", expected_token_not=loc1.token)
         loc2 = self.manager.snapshot("local")
         self.assertEqual(self.copied[-1], loc2.mcp_url)
 
-        # Stop all 3 -> event moves cleanly back up to Row 2
-        for prov in ("ngrok", "cloudflare", "local"):
-            self.manager.revoke(prov)
-        self.tui._render_frame(120, 26)
+        # Esc closes overlay -> logs immediately visible on Row 2 again
+        self.tui._process_input("\033")
+        self.assertFalse(self.tui._showing_banner())
+        self.tui._render_frame(110, 26)
         self.assertIn(2, self.tui._row_hitmap)
 
 

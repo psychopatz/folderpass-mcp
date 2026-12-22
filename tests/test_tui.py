@@ -41,33 +41,33 @@ class FolderPassTuiLayoutTests(unittest.TestCase):
     def test_empty_state_shows_clean_banner_visible_url_and_masked_pin(self) -> None:
         frame = self.tui._render_frame(100, 24)
         plain = _strip_ansi(frame)
-        # URL is visible openly; PIN is masked
+        # URL is visible openly inside the banner; PIN is masked inside the banner
         self.assertIn(self.public_url + "/mcp", plain)
         self.assertNotIn(self.secret_pin, plain)
-        self.assertIn("PIN: ••••••••", plain)
-        # Banner shows cleanly when empty, without redundant [b] Banner key
+        self.assertIn("Auth PIN", plain)
+        self.assertIn("••••••••", plain)
+        # Banner shows cleanly when empty, with [b]Hub shortcut and clickable FolderPass brand
         self.assertIn("F O L D E R P A S S", plain)
-        self.assertNotIn("[b]", plain)
-        self.assertNotIn("Banner", plain)
+        self.assertIn("[b]", plain)
         # No broken box glyphs (⧉ / ✎)
         self.assertNotIn("⧉", plain)
         self.assertNotIn("✎", plain)
 
         actions = {action for _r, _c1, _c2, action in self.tui._action_hitmap}
-        self.assertTrue({"copy_url", "copy_pin", "toggle_select", "toggle_filter", "clear"} <= actions)
-        self.assertNotIn("toggle_banner", actions)
+        self.assertTrue({"toggle_banner", "copy_url", "copy_pin", "toggle_select", "toggle_filter", "clear"} <= actions)
 
     def test_click_top_bar_url_and_pin_copy_real_values(self) -> None:
         frame = _strip_ansi(self.tui._render_frame(100, 24))
-        # Row 1 holds brand + PIN (never cramped with URLs); Row 2 holds dedicated ngrok URL bar
+        # Row 1 is streamlined (FolderPass brand + Hub toggle); URL & PIN live cleanly inside the banner overlay
         self.assertIn("ngrok", frame)
+        self.assertIn("Auth PIN", frame)
 
-        r_u, c1_u, _c2_u, _ = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "copy_url")
+        r_u, c1_u, _c2_u, _ = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "copy_url")
         self.tui._handle_click(0, c1_u, r_u, is_press=True)
         self.assertEqual(self.copied[-1], self.public_url + "/mcp")
         self.assertEqual(self.tui._status_msg, "Copied URL")
 
-        r_p, c1_p, _c2_p, _ = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[3] == "copy_pin")
+        r_p, c1_p, _c2_p, _ = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "copy_pin")
         self.tui._handle_click(0, c1_p, r_p, is_press=True)
         self.assertEqual(self.copied[-1], self.secret_pin)
         self.assertEqual(self.tui._status_msg, "Copied PIN")
@@ -110,8 +110,18 @@ class FolderPassTuiLayoutTests(unittest.TestCase):
         self.tui.push_event(ev)
         self.assertFalse(self.tui._showing_banner())
 
-        # Pressing 'b' does NOT toggle the banner anymore
+        # Pressing 'b' or clicking FolderPass on Row 1 overlays the banner over logs; Esc/b closes it
         self.tui._process_input("b")
+        self.assertTrue(self.tui._showing_banner())
+        self.tui._process_input("\033")
+        self.assertFalse(self.tui._showing_banner())
+
+        # Clicking FolderPass brand on Row 1 also toggles the banner overlay
+        self.tui._render_frame(100, 24)
+        brand_hit = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[1] == 1 and h[3] == "toggle_banner")
+        self.tui._handle_click(0, brand_hit[1], brand_hit[0], is_press=True)
+        self.assertTrue(self.tui._showing_banner())
+        self.tui._handle_click(0, brand_hit[1], brand_hit[0], is_press=True)
         self.assertFalse(self.tui._showing_banner())
 
         # Copy button on expanded event copies plain text

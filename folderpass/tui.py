@@ -275,7 +275,7 @@ class FolderPassTUI:
         self._scroll_from_bottom = 0
         self._hide_noise = True
         self._show_health = False
-        self._show_setup = False
+        self._show_banner = False
         self._confirm_undo = False
         self._select_mode = False
         self._dirty = threading.Event()
@@ -365,7 +365,7 @@ class FolderPassTUI:
         self._dirty.set()
 
     def _showing_banner(self) -> bool:
-        return self._visible_event_count() == 0
+        return self._show_banner or self._visible_event_count() == 0
 
     def _primary_copy_url(self) -> str:
         if self._exposure is not None:
@@ -544,14 +544,15 @@ class FolderPassTUI:
             else:
                 self._show_health = not self._show_health
                 if self._show_health:
-                    self._show_setup = False
-        elif action == "toggle_setup":
+                    self._show_banner = False
+        elif action == "toggle_banner":
             self._confirm_undo = False
-            if self._exposure is None:
-                self._set_status("Endpoints setup unavailable", tone="info", ttl_sec=2.0)
+            if self._visible_event_count() == 0:
+                self._show_banner = False
+                self._set_status("Banner active (no log events yet)", tone="info", ttl_sec=2.0)
             else:
-                self._show_setup = not self._show_setup
-                if self._show_setup:
+                self._show_banner = not self._show_banner
+                if self._show_banner:
                     self._show_health = False
         elif action == "jump_live":
             self._confirm_undo = False
@@ -584,6 +585,7 @@ class FolderPassTUI:
         elif action == "clear":
             self._events.clear()
             self._scroll_from_bottom = 0
+            self._show_banner = False
             self._confirm_undo = False
             self._set_status("Cleared", tone="info", ttl_sec=2.0)
         elif action == "undo":
@@ -601,7 +603,7 @@ class FolderPassTUI:
                     self._set_status(f"Undo failed: {exc}", tone="warn", ttl_sec=4.0)
 
     def _build_header_bar(self, width: int, exps: list[Any] | None = None) -> str:
-        """Row 1: Clean brand + mode badge + masked PIN + quick-start pills for OFF exposures (zero cramped URLs)."""
+        """Row 1: Single streamlined bar — clickable FolderPass brand on left, compact live endpoints indicator on right."""
         dot = f"{_GREEN}●{_RESET}{_BG_HEADER}"
         ver_str = f" v{self._version}" if self._version else ""
         mode_part = (
@@ -611,184 +613,70 @@ class FolderPassTUI:
         )
         if self._allow_sudo:
             mode_part += f"{_GRAY}·{_RESET}{_BG_HEADER}{_RED}SUDO{_RESET}{_BG_HEADER}"
+
         brand_full = f" {dot} {_CYAN}{_BOLD}FolderPass{_RESET}{_BG_HEADER}{_GRAY}{ver_str}{_RESET}{_BG_HEADER}{mode_part}"
         brand_mid = f" {dot} {_CYAN}{_BOLD}FolderPass{_RESET}{_BG_HEADER}{_GRAY}{ver_str}{_RESET}{_BG_HEADER}"
         brand_short = f" {dot} {_CYAN}{_BOLD}FolderPass{_RESET}{_BG_HEADER}"
 
-        pin_lbl = f" PIN: {mask_pin(self._pin_hint)} "
-        pin_len = len(pin_lbl)
+        showing = self._showing_banner()
+        active_exps = [e for e in (exps or []) if e.state in ("active", "starting")]
+        has_ngrok = any(e.provider == "ngrok" for e in active_exps)
+        active_labels: list[tuple[str, str]] = []
+        if self._public_url and not has_ngrok:
+            active_labels.append(("ngrok" if "ngrok" in self._public_url.lower() else "Tunnel", "active"))
+        for e in active_exps:
+            active_labels.append((e.label, e.state))
 
-        off_chips: list[tuple[str, str]] = [
-            (f" +{e.label} ", f"expose_enable:{e.provider}")
-            for e in (exps or [])
-            if e.state == "off"
-        ]
-        off_extra = sum(1 + len(lbl) for lbl, _act in off_chips)
-        right_vis = pin_len + off_extra + 1
+        toggle_chip = " ▴ Hub " if showing else " ▾ Hub "
+        summary_parts: list[str] = []
+        for idx, (lbl, st) in enumerate(active_labels):
+            scol = _GREEN if st == "active" else _YELLOW
+            sym = "●" if st == "active" else "◐"
+            if idx > 0:
+                summary_parts.append(f" {_GRAY}·{_RESET}{_BG_HEADER} ")
+            summary_parts.append(f"{scol}{sym}{_RESET}{_BG_HEADER} {_WHITE}{lbl}{_RESET}{_BG_HEADER}")
+        summary_str = "".join(summary_parts)
+        summary_vis = _visible_len(summary_str)
 
-        if _visible_len(brand_full) + right_vis + 2 <= width:
+        right_full_vis = (summary_vis + 2 if summary_vis else 0) + len(toggle_chip) + 1
+        right_min_vis = len(toggle_chip) + 1
+
+        if _visible_len(brand_full) + right_full_vis + 2 <= width:
             brand = brand_full
-        elif _visible_len(brand_mid) + right_vis + 2 <= width:
+            show_summary = bool(summary_vis)
+        elif _visible_len(brand_mid) + right_full_vis + 2 <= width:
             brand = brand_mid
+            show_summary = bool(summary_vis)
+        elif _visible_len(brand_mid) + right_min_vis + 2 <= width:
+            brand = brand_mid
+            show_summary = False
         else:
             brand = brand_short
+            show_summary = False
+
         brand_vis = _visible_len(brand)
+        # Clicking the FolderPass brand/icon toggles the Banner Overlay
+        self._action_hitmap.append((1, 1, min(width, brand_vis), "toggle_banner"))
 
-        # Fit as many off_chips as comfortably remain on narrow terminals.
-        fitted_off: list[tuple[str, str]] = []
-        used_right = pin_len + 1
-        for chip_lbl, chip_act in off_chips:
-            if brand_vis + used_right + 1 + len(chip_lbl) + 1 <= width:
-                fitted_off.append((chip_lbl, chip_act))
-                used_right += 1 + len(chip_lbl)
-
-        gap = max(1, width - brand_vis - used_right)
+        right_vis = (summary_vis + 2 if show_summary else 0) + len(toggle_chip) + 1
+        gap = max(1, width - brand_vis - right_vis)
         out = [f"{_BG_HEADER}{brand}{' ' * gap}"]
         cur_col = brand_vis + gap + 1
 
-        # Clickable masked PIN pill
-        c1_p = cur_col
-        c2_p = cur_col + pin_len - 1
-        if c2_p <= width:
-            self._action_hitmap.append((1, c1_p, c2_p, "copy_pin"))
-        out.append(f"{_BG_CHIP}{pin_lbl}{_RESET}{_BG_HEADER}")
-        cur_col += pin_len
+        if show_summary:
+            out.append(f"{summary_str}  ")
+            cur_col += summary_vis + 2
 
-        for chip_lbl, chip_act in fitted_off:
-            out.append(" ")
-            cur_col += 1
-            c1_c = cur_col
-            c2_c = cur_col + len(chip_lbl) - 1
-            if c2_c <= width:
-                self._action_hitmap.append((1, c1_c, c2_c, chip_act))
-            out.append(f"{_BG_CHIP_CF_OFF}{chip_lbl}{_RESET}{_BG_HEADER}")
-            cur_col += len(chip_lbl)
+        c1_t = cur_col
+        c2_t = cur_col + len(toggle_chip) - 1
+        if c2_t <= width:
+            self._action_hitmap.append((1, c1_t, c2_t, "toggle_banner"))
+        chip_bg = _BG_CHIP_URL if showing else _BG_CHIP
+        out.append(f"{chip_bg}{toggle_chip}{_RESET}{_BG_HEADER}")
+        cur_col += len(toggle_chip)
 
         rem = max(0, width - (cur_col - 1))
         out.append(f"{_BG_HEADER}{' ' * rem}{_RESET}")
-        return _clip_ansi("".join(out), width)
-
-    def _build_external_bar(self, width: int, row_num: int = 2) -> str:
-        """Dedicated row for an externally supplied `--public-url` when managed ngrok is not active."""
-        lbl = "ngrok" if "ngrok" in self._public_url.lower() else "Tunnel"
-        prefix = f" {_GREEN}●{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl:<10}{_RESET}{_BG_EXP_BAR}"
-        prefix_vis = _visible_len(prefix)
-        max_url = max(14, width - prefix_vis - 4)
-        url_disp = self._mcp_url
-        if len(url_disp) > max_url and url_disp.startswith("https://"):
-            url_disp = url_disp[len("https://") :]
-        if len(url_disp) > max_url:
-            url_disp = url_disp[: max_url - 1] + "…"
-        url_lbl = f" {url_disp} "
-        gap = max(1, width - prefix_vis - len(url_lbl) - 1)
-        c1 = prefix_vis + gap + 1
-        c2 = c1 + len(url_lbl) - 1
-        if c2 <= width:
-            self._action_hitmap.append((row_num, c1, c2, "copy_url"))
-        rem = max(0, width - c2)
-        return _clip_ansi(
-            f"{_BG_EXP_BAR}{prefix}{' ' * gap}{_BG_CHIP_URL}{url_lbl}{_RESET}{_BG_EXP_BAR}{' ' * rem}{_RESET}",
-            width,
-        )
-
-    def _build_exposure_bar(self, width: int, exp: Any, row_num: int = 2) -> str:
-        """Dedicated full-width endpoint row: Label + full URL (+ Key) + ★ Autorun + [↻] + [✕]."""
-        lbl = exp.label or "Tunnel"
-        prov = exp.provider
-        if exp.state == "starting":
-            left = f" {_YELLOW}◐{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl:<10}{_RESET}{_BG_EXP_BAR} Starting…"
-            cancel_lbl = " ✕ Cancel "
-            left_vis = _visible_len(left)
-            gap = max(1, width - left_vis - len(cancel_lbl) - 1)
-            c1 = left_vis + gap + 1
-            c2 = c1 + len(cancel_lbl) - 1
-            if c2 <= width:
-                self._action_hitmap.append((row_num, c1, c2, f"expose_revoke:{prov}"))
-            rem = max(0, width - c2)
-            return _clip_ansi(
-                f"{_BG_EXP_BAR}{left}{' ' * gap}{_BG_CHIP_DANGER}{cancel_lbl}{_RESET}{_BG_EXP_BAR}{' ' * rem}{_RESET}",
-                width,
-            )
-
-        if exp.state == "error":
-            retry_lbl = " ↻ Retry "
-            close_lbl = " ✕ "
-            right_len = len(retry_lbl) + 1 + len(close_lbl) + 1
-            max_err = max(10, width - right_len - 16)
-            err_txt = exp.error or "Failed"
-            if len(err_txt) > max_err:
-                err_txt = err_txt[: max_err - 1] + "…"
-            left = f" {_RED}✕{_RESET}{_BG_EXP_BAR} {_BOLD}{lbl:<10}{_RESET}{_BG_EXP_BAR} {_YELLOW}{err_txt}{_RESET}{_BG_EXP_BAR}"
-            left_vis = _visible_len(left)
-            gap = max(1, width - left_vis - right_len)
-            cur = left_vis + gap + 1
-            c1_r, c2_r = cur, cur + len(retry_lbl) - 1
-            if c2_r <= width:
-                self._action_hitmap.append((row_num, c1_r, c2_r, f"expose_enable:{prov}"))
-            cur = c2_r + 2
-            c1_x, c2_x = cur, cur + len(close_lbl) - 1
-            if c2_x <= width:
-                self._action_hitmap.append((row_num, c1_x, c2_x, f"expose_revoke:{prov}"))
-            rem = max(0, width - c2_x)
-            return _clip_ansi(
-                f"{_BG_EXP_BAR}{left}{' ' * gap}"
-                f"{_BG_CHIP}{retry_lbl}{_RESET}{_BG_EXP_BAR} "
-                f"{_BG_CHIP_DANGER}{close_lbl}{_RESET}{_BG_EXP_BAR}{' ' * rem}{_RESET}",
-                width,
-            )
-
-        # Active state: clean dedicated row with aligned label + full URL + right-side controls
-        prefix = f" {_GREEN}●{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl:<10}{_RESET}{_BG_EXP_BAR}"
-        prefix_vis = _visible_len(prefix)
-        auth_mode = getattr(exp, "auth_mode", "header")
-        has_key_chip = auth_mode == "header"
-        has_rotate = bool(getattr(exp, "supports_rotate", True))
-        is_auto = bool(getattr(exp, "autorun", False))
-
-        key_lbl = " Key: •••••••• "
-        auto_lbl = " ★ " if is_auto else " ☆ "
-        auto_bg = _BG_CHIP_AUTO_ON if is_auto else _BG_CHIP_AUTO_OFF
-        rot_lbl = " ↻ "
-        rev_lbl = " ✕ "
-
-        tail_chips: list[tuple[str, str, str]] = []
-        if has_key_chip:
-            tail_chips.append((key_lbl, _BG_CHIP, f"expose_copy_key:{prov}"))
-        tail_chips.append((auto_lbl, auto_bg, f"expose_autorun:{prov}"))
-        if has_rotate:
-            tail_chips.append((rot_lbl, _BG_CHIP, f"expose_rotate:{prov}"))
-        tail_chips.append((rev_lbl, _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
-
-        controls_len = sum(len(c[0]) for c in tail_chips) + len(tail_chips)  # 1 space between each + trailing 1
-        max_url = max(14, width - prefix_vis - controls_len - 4)
-        url_disp = getattr(exp, "display_url", "") or exp.mcp_url
-        if len(url_disp) > max_url and url_disp.startswith("https://"):
-            url_disp = url_disp[len("https://") :]
-        if len(url_disp) > max_url:
-            url_disp = url_disp[: max_url - 1] + "…"
-        url_lbl = f" {url_disp} "
-        url_bg = _BG_CHIP_URL if auth_mode == "oauth" else _BG_CHIP_CF_ON
-
-        right_vis = len(url_lbl) + controls_len
-        gap = max(1, width - prefix_vis - right_vis)
-
-        out = [f"{_BG_EXP_BAR}{prefix}{' ' * gap}"]
-        cur = prefix_vis + gap + 1
-
-        chips: list[tuple[str, str, str]] = [(url_lbl, url_bg, f"expose_copy_url:{prov}"), *tail_chips]
-        for idx, (chip_lbl, bg_style, act) in enumerate(chips):
-            c1 = cur
-            c2 = cur + len(chip_lbl) - 1
-            if c2 <= width:
-                self._action_hitmap.append((row_num, c1, c2, act))
-            out.append(f"{bg_style}{chip_lbl}{_RESET}{_BG_EXP_BAR}")
-            cur = c2 + 1
-            if idx < len(chips) - 1:
-                out.append(" ")
-                cur += 1
-
-        rem = max(0, width - (cur - 1))
-        out.append(f"{' ' * rem}{_RESET}")
         return _clip_ansi("".join(out), width)
 
     def _build_banner_lines(
@@ -799,14 +687,15 @@ class FolderPassTUI:
         body_start_row: int = 2,
         exps: list[Any] | None = None,
     ) -> list[str]:
-        """Minimal empty-state welcome card with Swiss-Army-Knife endpoints & autorun stars."""
-        box_w = min(max(48, width - 6), 68)
+        """Unified Swiss-Army-Knife Banner Overlay: PIN, full endpoint URLs, icon actions, and ★ autorun."""
+        box_w = min(max(52, width - 4), 92)
         inner_w = box_w - 2
         pad_left = max(0, (width - box_w) // 2)
         indent = " " * pad_left
+        has_logs = self._visible_event_count() > 0
 
         def _row(content: str) -> str:
-            clipped = _clip_ansi(content, max(1, inner_w - 2))
+            clipped = _clip_ansi(content, max(1, inner_w))
             vis = _visible_len(clipped)
             fill = max(0, inner_w - vis)
             return f"{indent}{_CYAN}│{_RESET}{_BG_BANNER}{clipped}{_BG_BANNER}{' ' * fill}{_RESET}{_CYAN}│{_RESET}"
@@ -829,88 +718,167 @@ class FolderPassTUI:
         if len(self._workspaces) > 5:
             ws_list += f" +{len(self._workspaces) - 5}"
 
-        expose_hits: list[tuple[int, int, int, str]] = []  # (card_row_idx, vis_off, length, action)
+        banner_hits: list[tuple[int, int, int, str]] = []  # (card_row_idx, vis_off, length, action)
 
-        def _make_expose_row(exp_item: Any, card_row_idx: int, is_first: bool) -> str:
+        def _make_title_row(card_row_idx: int) -> str:
+            title = f"  {_CYAN}{_BOLD}F O L D E R P A S S   M C P{_RESET}{_BG_BANNER}"
+            if not has_logs:
+                return _row(title)
+            close_lbl = " ✕ "
+            t_vis = _visible_len(title)
+            gap = max(1, inner_w - t_vis - len(close_lbl) - 1)
+            banner_hits.append((card_row_idx, t_vis + gap, len(close_lbl), "toggle_banner"))
+            return _row(f"{title}{' ' * gap}{_BG_CHIP}{close_lbl}{_RESET}{_BG_BANNER}")
+
+        def _make_pin_row(card_row_idx: int) -> str:
+            prefix = f"  {_GRAY}Auth PIN{_RESET}{_BG_BANNER}  "
+            pin_chip = f" {mask_pin(self._pin_hint)} "
+            vis_off = _visible_len(prefix)
+            banner_hits.append((card_row_idx, vis_off, len(pin_chip), "copy_pin"))
+            hint = f"  {_GRAY}(click or [p] to copy){_RESET}{_BG_BANNER}"
+            return _row(f"{prefix}{_BG_CHIP}{pin_chip}{_RESET}{_BG_BANNER}{hint}")
+
+        def _make_external_row(card_row_idx: int) -> str:
+            lbl = "ngrok" if "ngrok" in self._public_url.lower() else "Tunnel"
+            prefix = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_BOLD}{lbl:<10}{_RESET}{_BG_BANNER} "
+            p_vis = _visible_len(prefix)
+            max_url = max(16, inner_w - p_vis - 4)
+            url_disp = self._mcp_url
+            if len(url_disp) > max_url and url_disp.startswith("https://"):
+                url_disp = url_disp[len("https://") :]
+            if len(url_disp) > max_url:
+                url_disp = url_disp[: max_url - 1] + "…"
+            url_chip = f" {url_disp} "
+            banner_hits.append((card_row_idx, p_vis, len(url_chip), "copy_url"))
+            return _row(f"{prefix}{_BG_CHIP_URL}{url_chip}{_RESET}{_BG_BANNER}")
+
+        def _make_endpoint_row(exp_item: Any, card_row_idx: int) -> str:
             prov = exp_item.provider
             auth_mode = getattr(exp_item, "auth_mode", "header")
             has_key = auth_mode == "header"
             has_rot = bool(getattr(exp_item, "supports_rotate", True))
             is_auto = bool(getattr(exp_item, "autorun", False))
-            prefix = f"  {_GRAY}Endpoints{_RESET}{_BG_BANNER} " if is_first else "            "
-            parts = [prefix]
-            vis_off = _visible_len(prefix)
+
+            parts: list[str] = ["  "]
+            vis_off = 2
 
             def _add_chip(text: str, bg: str, act: str) -> None:
                 nonlocal vis_off
                 if vis_off + len(text) <= inner_w - 1:
-                    expose_hits.append((card_row_idx, vis_off, len(text), act))
+                    banner_hits.append((card_row_idx, vis_off, len(text), act))
                     parts.append(f"{bg}{text}{_RESET}{_BG_BANNER}")
                     vis_off += len(text)
 
-            # Autorun star toggle first on each endpoint row
+            # Startup autorun star icon
             _add_chip(" ★ " if is_auto else " ☆ ", _BG_CHIP_AUTO_ON if is_auto else _BG_CHIP_AUTO_OFF, f"expose_autorun:{prov}")
             parts.append(" ")
             vis_off += 1
 
-            if exp_item.state == "off":
-                st = f"{_GRAY}{exp_item.label:<10} OFF{_RESET}{_BG_BANNER}  "
-                parts.append(st)
-                vis_off += _visible_len(st)
-                _add_chip(" Enable & Copy ", _BG_CHIP_CF_OFF, f"expose_enable:{prov}")
+            if exp_item.state == "active":
+                dot_c, dot_ch = _GREEN, "●"
             elif exp_item.state == "starting":
-                st = f"{_YELLOW}{exp_item.label:<10} …  {_RESET}{_BG_BANNER}  "
-                parts.append(st)
-                vis_off += _visible_len(st)
-                _add_chip(" Cancel ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")
-            elif exp_item.state == "active":
-                st = f"{_GREEN}{exp_item.label:<10} ON {_RESET}{_BG_BANNER}  "
-                parts.append(st)
-                vis_off += _visible_len(st)
-                url_bg = _BG_CHIP_URL if auth_mode == "oauth" else _BG_CHIP_CF_ON
-                _add_chip(" Copy URL ", url_bg, f"expose_copy_url:{prov}")
-                if has_key:
-                    parts.append(" ")
-                    vis_off += 1
-                    _add_chip(" Key ", _BG_CHIP, f"expose_copy_key:{prov}")
-                if has_rot:
-                    parts.append(" ")
-                    vis_off += 1
-                    _add_chip(" ↻ ", _BG_CHIP, f"expose_rotate:{prov}")
-                parts.append(" ")
-                vis_off += 1
-                _add_chip(" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")
+                dot_c, dot_ch = _YELLOW, "◐"
+            elif exp_item.state == "error":
+                dot_c, dot_ch = _RED, "✕"
             else:
-                st = f"{_RED}{exp_item.label:<10} ERR{_RESET}{_BG_BANNER}  "
-                parts.append(st)
-                vis_off += _visible_len(st)
-                _add_chip(" Retry ", _BG_CHIP, f"expose_enable:{prov}")
-                parts.append(" ")
-                vis_off += 1
-                _add_chip(" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")
+                dot_c, dot_ch = _GRAY, "○"
+
+            lbl_str = f"{dot_c}{dot_ch}{_RESET}{_BG_BANNER} {_BOLD if exp_item.state == 'active' else _GRAY}{exp_item.label:<10}{_RESET}{_BG_BANNER} "
+            parts.append(lbl_str)
+            vis_off += _visible_len(lbl_str)
+
+            if exp_item.state == "off":
+                off_txt = f"{_GRAY}off{_RESET}{_BG_BANNER}"
+                play_lbl = " ▶ "
+                gap = max(1, inner_w - vis_off - 3 - len(play_lbl) - 1)
+                parts.append(f"{off_txt}{' ' * gap}")
+                vis_off += 3 + gap
+                _add_chip(play_lbl, _BG_CHIP_CF_OFF, f"expose_enable:{prov}")
+            elif exp_item.state == "starting":
+                st_txt = f"{_YELLOW}starting…{_RESET}{_BG_BANNER}"
+                stop_lbl = " ✕ "
+                gap = max(1, inner_w - vis_off - 9 - len(stop_lbl) - 1)
+                parts.append(f"{st_txt}{' ' * gap}")
+                vis_off += 9 + gap
+                _add_chip(stop_lbl, _BG_CHIP_DANGER, f"expose_revoke:{prov}")
+            elif exp_item.state == "active":
+                tail: list[tuple[str, str, str]] = []
+                if has_key:
+                    tail.append((" Key ", _BG_CHIP, f"expose_copy_key:{prov}"))
+                if has_rot:
+                    tail.append((" ↻ ", _BG_CHIP, f"expose_rotate:{prov}"))
+                tail.append((" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
+
+                tail_len = sum(len(t[0]) for t in tail) + len(tail)  # 1 space before each chip
+                max_url = max(14, inner_w - vis_off - tail_len - 3)
+                url_disp = getattr(exp_item, "display_url", "") or exp_item.mcp_url
+                if len(url_disp) > max_url and url_disp.startswith("https://"):
+                    url_disp = url_disp[len("https://") :]
+                if len(url_disp) > max_url:
+                    url_disp = url_disp[: max_url - 1] + "…"
+                url_chip = f" {url_disp} "
+                url_bg = _BG_CHIP_URL if auth_mode == "oauth" else _BG_CHIP_CF_ON
+
+                _add_chip(url_chip, url_bg, f"expose_copy_url:{prov}")
+                gap = max(1, inner_w - vis_off - tail_len - 1)
+                parts.append(" " * gap)
+                vis_off += gap
+                for idx_t, (t_lbl, t_bg, t_act) in enumerate(tail):
+                    _add_chip(t_lbl, t_bg, t_act)
+                    if idx_t < len(tail) - 1:
+                        parts.append(" ")
+                        vis_off += 1
+            else:
+                tail_err = [(" ↻ ", _BG_CHIP, f"expose_enable:{prov}"), (" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")]
+                tail_len = sum(len(t[0]) for t in tail_err) + len(tail_err)
+                max_err = max(8, inner_w - vis_off - tail_len - 2)
+                err_txt = (exp_item.error or "error")
+                if len(err_txt) > max_err:
+                    err_txt = err_txt[: max_err - 1] + "…"
+                parts.append(f"{_YELLOW}{err_txt}{_RESET}{_BG_BANNER}")
+                vis_off += len(err_txt)
+                gap = max(1, inner_w - vis_off - tail_len - 1)
+                parts.append(" " * gap)
+                vis_off += gap
+                for idx_t, (t_lbl, t_bg, t_act) in enumerate(tail_err):
+                    _add_chip(t_lbl, t_bg, t_act)
+                    if idx_t < len(tail_err) - 1:
+                        parts.append(" ")
+                        vis_off += 1
 
             return _row("".join(parts))
 
-        card = [
-            top,
-            _row(f"  {_CYAN}{_BOLD}F O L D E R P A S S   M C P{_RESET}{_BG_BANNER}"),
-            sep,
-            _row(f"  {_GRAY}Mode{_RESET}{_BG_BANNER}      {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  {_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}"),
-            _row(f"  {_GRAY}Mounts{_RESET}{_BG_BANNER}    {_WHITE}{len(self._workspaces)}{_RESET}{_BG_BANNER} {_GRAY}({ws_list or 'none'}){_RESET}{_BG_BANNER}"),
-        ]
-        for idx_e, exp_item in enumerate(exps or []):
-            card_row_idx = len(card)
-            card.append(_make_expose_row(exp_item, card_row_idx, is_first=(idx_e == 0)))
-        card.extend(
-            [
-                sep,
-                _row(f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(★ = startup autorun, [s] Setup){_RESET}{_BG_BANNER}"),
-                bot,
-            ]
+        card: list[str] = [top]
+        card.append(_make_title_row(len(card)))
+        card.append(sep)
+        card.append(
+            _row(
+                f"  {_GRAY}Mode{_RESET}{_BG_BANNER}      {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+                f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+                f"{_GRAY}Mounts{_RESET}{_BG_BANNER} {_WHITE}{len(self._workspaces)}{_RESET}{_BG_BANNER} {_GRAY}({ws_list or 'none'}){_RESET}{_BG_BANNER}"
+            )
         )
+        card.append(_make_pin_row(len(card)))
+
+        exp_list = list(exps or [])
+        has_managed_ngrok = any(e.provider == "ngrok" and e.state in ("active", "starting") for e in exp_list)
+        if (self._public_url and not has_managed_ngrok) or exp_list:
+            card.append(sep)
+            if self._public_url and not has_managed_ngrok:
+                card.append(_make_external_row(len(card)))
+            for exp_item in exp_list:
+                card.append(_make_endpoint_row(exp_item, len(card)))
+
+        card.append(sep)
+        if has_logs:
+            hint_line = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click URL/PIN copy · ▶ start · ★ auto · ↻ rotate · ✕ stop · [b]/Esc logs{_RESET}{_BG_BANNER}"
+        else:
+            hint_line = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ start · ★ auto · ↻ rotate · ✕ stop){_RESET}{_BG_BANNER}"
+        card.append(_row(hint_line))
+        card.append(bot)
 
         top_pad = max(0, (body_h - len(card)) // 3) if body_h > len(card) else 0
-        for card_row_idx, vis_off, seg_len, act in expose_hits:
+        for card_row_idx, vis_off, seg_len, act in banner_hits:
             screen_row = body_start_row + top_pad + card_row_idx
             if screen_row < body_start_row + body_h:
                 c1 = pad_left + 2 + vis_off
@@ -921,79 +889,6 @@ class FolderPassTUI:
         if top_pad > 0:
             return [""] * top_pad + card
         return card
-
-    def _build_setup_panel(self, width: int, start_row: int, exps: list[Any]) -> list[str]:
-        """Swiss-Army-Knife Endpoints & Startup Autorun drawer anchored above the footer."""
-        close_lbl = " [s] Close "
-        hdr_left = f" {_CYAN}{_BOLD}Endpoints & Startup Autorun{_RESET}{_BG_HEALTH}  {_GRAY}(saved to settings.json){_RESET}{_BG_HEALTH}"
-        hdr_left_vis = _visible_len(hdr_left)
-        gap = max(1, width - hdr_left_vis - len(close_lbl) - 1)
-        c1 = hdr_left_vis + gap + 1
-        c2 = c1 + len(close_lbl) - 1
-        if c2 <= width:
-            self._action_hitmap.append((start_row, c1, c2, "toggle_setup"))
-        hdr_rem = max(0, width - c2)
-        lines = [
-            _clip_ansi(
-                f"{_BG_HEALTH}{hdr_left}{' ' * gap}{_BG_CHIP}{close_lbl}{_RESET}{_BG_HEALTH}{' ' * hdr_rem}{_RESET}",
-                width,
-            )
-        ]
-
-        for idx, exp in enumerate(exps):
-            row_num = start_row + 1 + idx
-            prov = exp.provider
-            auth_mode = getattr(exp, "auth_mode", "header")
-            has_key = auth_mode == "header"
-            has_rot = bool(getattr(exp, "supports_rotate", True))
-            is_auto = bool(getattr(exp, "autorun", False))
-
-            if exp.state == "active":
-                dot_c, st_c, st_txt = _GREEN, _GREEN, "ON "
-            elif exp.state == "starting":
-                dot_c, st_c, st_txt = _YELLOW, _YELLOW, "…  "
-            elif exp.state == "error":
-                dot_c, st_c, st_txt = _RED, _RED, "ERR"
-            else:
-                dot_c, st_c, st_txt = _GRAY, _GRAY, "OFF"
-
-            left = f"  {dot_c}{'●' if exp.state != 'off' else '○'}{_RESET}{_BG_HEALTH} {_BOLD}{exp.label:<10}{_RESET}{_BG_HEALTH} {st_c}{st_txt}{_RESET}{_BG_HEALTH}"
-            left_vis = _visible_len(left)
-
-            auto_lbl = " ★ Auto: ON  " if is_auto else " ☆ Auto: OFF "
-            auto_bg = _BG_CHIP_AUTO_ON if is_auto else _BG_CHIP_AUTO_OFF
-            chips: list[tuple[str, str, str]] = [(auto_lbl, auto_bg, f"expose_autorun:{prov}")]
-            if exp.state == "active":
-                url_bg = _BG_CHIP_URL if auth_mode == "oauth" else _BG_CHIP_CF_ON
-                chips.append((" Copy URL ", url_bg, f"expose_copy_url:{prov}"))
-                if has_key:
-                    chips.append((" Key ", _BG_CHIP, f"expose_copy_key:{prov}"))
-                if has_rot:
-                    chips.append((" ↻ ", _BG_CHIP, f"expose_rotate:{prov}"))
-                chips.append((" Stop ", _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
-            elif exp.state == "starting":
-                chips.append((" Cancel ", _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
-            else:
-                chips.append((" Start ", _BG_CHIP_CF_OFF, f"expose_enable:{prov}"))
-
-            out = [f"{_BG_HEALTH}{left}  "]
-            cur = left_vis + 3
-            for c_idx, (c_lbl, c_bg, c_act) in enumerate(chips):
-                c1_ch = cur
-                c2_ch = cur + len(c_lbl) - 1
-                if c2_ch <= width:
-                    self._action_hitmap.append((row_num, c1_ch, c2_ch, c_act))
-                out.append(f"{c_bg}{c_lbl}{_RESET}{_BG_HEALTH}")
-                cur = c2_ch + 1
-                if c_idx < len(chips) - 1:
-                    out.append(" ")
-                    cur += 1
-
-            rem = max(0, width - (cur - 1))
-            out.append(f"{' ' * rem}{_RESET}")
-            lines.append(_clip_ansi("".join(out), width))
-
-        return lines
 
     def _build_health_panel(self, width: int, start_row: int) -> list[str]:
         """Compact expandable Connection & Ping Health drawer anchored above the footer."""
@@ -1057,11 +952,11 @@ class FolderPassTUI:
             status_part = f"  {_GRAY}│{_RESET}{_BG_FOOTER} {tone_col}{status_msg}{_RESET}{_BG_FOOTER}"
 
         # Build right shortcuts first so we know exact space available for the live health strip.
-        items: list[tuple[str, str, str]] = []
+        items: list[tuple[str, str, str]] = [
+            ("toggle_banner", "[b]", "Hub"),
+        ]
         if self._health is not None:
             items.append(("toggle_health", "[h]", "Health"))
-        if self._exposure is not None:
-            items.append(("toggle_setup", "[s]", "Setup"))
         items.extend(
             [
                 ("toggle_select", "[m]", "Select"),
@@ -1254,12 +1149,9 @@ class FolderPassTUI:
         width = max(50, width)
         height = max(10, height)
         exps = self._exposure_snapshots()
-        active_bars = [e for e in exps if e.state in ("starting", "active", "error")]
-        has_ngrok_bar = any(e.provider == "ngrok" for e in active_bars)
-        show_external_bar = bool(self._public_url) and not has_ngrok_bar
 
-        header_rows = 1 + (1 if show_external_bar else 0) + len(active_bars)
-        body_start_row = header_rows + 1
+        header_rows = 1
+        body_start_row = 2
 
         self._row_hitmap.clear()
         self._action_hitmap.clear()
@@ -1267,13 +1159,7 @@ class FolderPassTUI:
 
         drawer_lines: list[str] = []
         avail_after_header = max(1, height - header_rows - 1)
-        if self._show_setup and self._exposure is not None and avail_after_header >= 4:
-            est_rows = 1 + max(1, len(exps))
-            drawer_start_row = body_start_row + max(1, avail_after_header - est_rows)
-            drawer_lines = self._build_setup_panel(width, drawer_start_row, exps)
-            if len(drawer_lines) > avail_after_header - 1:
-                drawer_lines = drawer_lines[: max(0, avail_after_header - 1)]
-        elif self._show_health and self._health is not None and avail_after_header >= 4:
+        if self._show_health and self._health is not None and not self._showing_banner() and avail_after_header >= 4:
             est_rows = 1 + max(1, min(5, len(self._health_snapshots())))
             drawer_start_row = body_start_row + max(1, avail_after_header - est_rows)
             drawer_lines = self._build_health_panel(width, drawer_start_row)
@@ -1284,13 +1170,6 @@ class FolderPassTUI:
 
         out: list[str] = ["\033[H"]
         out.append(f"{self._build_header_bar(width, exps)}\033[K\r\n")
-        next_row = 2
-        if show_external_bar:
-            out.append(f"{self._build_external_bar(width, row_num=next_row)}\033[K\r\n")
-            next_row += 1
-        for exp_bar in active_bars:
-            out.append(f"{self._build_exposure_bar(width, exp_bar, row_num=next_row)}\033[K\r\n")
-            next_row += 1
 
         if self._showing_banner():
             banner_rows = self._build_banner_lines(width, body_h, body_start_row=body_start_row, exps=exps)
@@ -1424,9 +1303,9 @@ class FolderPassTUI:
             if buf.startswith("\033"):
                 if len(buf) == 1:
                     with self._lock:
-                        if self._show_health or self._show_setup:
+                        if self._show_health or self._show_banner:
                             self._show_health = False
-                            self._show_setup = False
+                            self._show_banner = False
                             self._dirty.set()
                             return ""
                 if len(buf) < 16 and not any(c in buf[1:] for c in "mM~ABCD"):
@@ -1445,10 +1324,12 @@ class FolderPassTUI:
                 "Y": "copy_url",
                 "p": "copy_pin",
                 "P": "copy_pin",
+                "b": "toggle_banner",
+                "B": "toggle_banner",
+                "s": "toggle_banner",
+                "S": "toggle_banner",
                 "h": "toggle_health",
                 "H": "toggle_health",
-                "s": "toggle_setup",
-                "S": "toggle_setup",
                 "m": "toggle_select",
                 "M": "toggle_select",
                 "a": "toggle_all",
