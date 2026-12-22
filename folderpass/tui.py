@@ -51,6 +51,7 @@ _RED = "\033[38;5;203m"
 
 _BG_HEADER = "\033[48;2;24;28;38m\033[38;5;252m"
 _BG_EXP_BAR = "\033[48;2;20;32;42m\033[38;5;252m"
+_BG_HEALTH = "\033[48;2;20;26;36m\033[38;5;252m"
 _BG_FOOTER = "\033[48;2;22;26;34m\033[38;5;250m"
 _BG_SELECT_BAR = "\033[48;2;118;76;14m\033[38;5;231m\033[1m"
 _BG_STICKY = "\033[48;2;36;40;56m"
@@ -199,6 +200,11 @@ class TuiEvent:
     border_color: str = ""
     children: list["TuiEvent"] = field(default_factory=list)
     index_label: str = ""
+    source_label: str = ""
+    source_color: str = ""
+    is_noise: bool = False
+    coalesce_key: str = ""
+    repeat_count: int = 1
 
     @property
     def expandable(self) -> bool:
@@ -206,14 +212,17 @@ class TuiEvent:
 
     def plain_text(self) -> str:
         """Render clean ANSI-free text for one-click clipboard copy."""
+        rep = f"×{self.repeat_count}" if self.repeat_count > 1 else ""
         hdr_parts = [
             p
             for p in (
                 self.index_label,
                 self.tag.strip(),
+                self.source_label,
                 self.file_label,
                 _strip_ansi(self.summary),
                 _strip_ansi(self.meta),
+                rep,
             )
             if p
         ]
@@ -243,6 +252,7 @@ class FolderPassTUI:
         enable_snapshots: bool = True,
         clipboard_callback: Callable[[str], tuple[bool, str]] | None = None,
         exposure_manager: Any | None = None,
+        health_tracker: Any | None = None,
     ) -> None:
         self._public_url = str(public_url or "").rstrip("/")
         self._mcp_url = f"{self._public_url}/mcp" if self._public_url else "/mcp"
@@ -256,11 +266,13 @@ class FolderPassTUI:
         self._enable_snapshots = bool(enable_snapshots)
         self._copy_fn = clipboard_callback or _copy_to_clipboard
         self._exposure = exposure_manager
+        self._health = health_tracker
 
         self._lock = threading.RLock()
         self._events: deque[TuiEvent] = deque(maxlen=300)
         self._scroll_from_bottom = 0
-        self._hide_noise = False
+        self._hide_noise = True
+        self._show_health = False
         self._confirm_undo = False
         self._select_mode = False
         self._dirty = threading.Event()
@@ -268,6 +280,8 @@ class FolderPassTUI:
 
         if self._exposure is not None:
             self._exposure.subscribe(self._on_exposure_change)
+        if self._health is not None:
+            self._health.subscribe(self._on_health_change)
 
         # Maps 1-based screen row -> (TuiEvent, file_c1, file_c2, copy_c1, copy_c2)
         self._row_hitmap: dict[int, tuple[TuiEvent, int, int, int, int]] = {}
@@ -291,8 +305,55 @@ class FolderPassTUI:
             self._status_expires_at = 0.0
         return self._status_msg, self._status_tone
 
+    def _on_health_change(self) -> None:
+        self._dirty.set()
+
+    def _is_event_noise(self, ev: TuiEvent) -> bool:
+        return bool(ev.is_noise) or ev.tag.strip() in ("Probe", "Close", "Event", "Ping", "Sync", "CORS")
+
+    def _visible_event_count(self) -> int:
+        if not self._hide_noise:
+            return len(self._events)
+        return sum(1 for e in self._events if not self._is_event_noise(e))
+
+    def _health_snapshots(self) -> list[Any]:
+        if self._health is None:
+            return []
+        try:
+            return list(self._health.snapshots())
+        except Exception:
+            return []
+
+    def _health_signature(self) -> tuple[Any, ...]:
+        if self._health is None:
+            return ()
+        snaps = self._health_snapshots()
+        return tuple((s.channel_id, s.status, s.age_text, s.error_count, s.quiet_heartbeats) for s in snaps)
+
     def push_event(self, ev: TuiEvent) -> None:
         with self._lock:
+            if ev.coalesce_key and self._events:
+                ev_noise = self._is_event_noise(ev)
+                target: TuiEvent | None = None
+                if ev_noise:
+                    # Coalesce with the latest event if it shares the same noise coalesce_key.
+                    if self._events[-1].coalesce_key == ev.coalesce_key:
+                        target = self._events[-1]
+                else:
+                    # For visible events (e.g. Connect), skip over hidden quiet pings so Clean mode deduplicates cleanly.
+                    for prev in reversed(self._events):
+                        if self._is_event_noise(prev):
+                            continue
+                        if prev.coalesce_key == ev.coalesce_key:
+                            target = prev
+                        break
+                if target is not None:
+                    target.ts = ev.ts
+                    target.summary = ev.summary
+                    target.meta = ev.meta
+                    target.repeat_count += 1
+                    self._dirty.set()
+                    return
             self._events.append(ev)
         self._dirty.set()
 
@@ -301,7 +362,7 @@ class FolderPassTUI:
         self._dirty.set()
 
     def _showing_banner(self) -> bool:
-        return len(self._events) == 0
+        return self._visible_event_count() == 0
 
     def _copy_secret(self, kind: str) -> None:
         if kind == "url":
@@ -443,10 +504,22 @@ class FolderPassTUI:
             self._select_mode = not self._select_mode
             if not self._select_mode:
                 self._set_status("Mouse clicks active", tone="ok", ttl_sec=2.0)
+        elif action == "toggle_health":
+            self._confirm_undo = False
+            if self._health is None:
+                self._set_status("Health monitor unavailable", tone="info", ttl_sec=2.0)
+            else:
+                self._show_health = not self._show_health
+        elif action == "jump_live":
+            self._confirm_undo = False
+            self._scroll_from_bottom = 0
         elif action == "toggle_filter":
             self._hide_noise = not self._hide_noise
             self._confirm_undo = False
-            self._set_status("Hiding probes/close" if self._hide_noise else "Showing all events", tone="info")
+            self._set_status(
+                "Clean feed (hiding pings/preflights)" if self._hide_noise else "Raw feed (showing HTTP/ping traffic)",
+                tone="info",
+            )
         elif action == "toggle_all":
             self._confirm_undo = False
             expandable = [e for e in self._events if e.expandable]
@@ -501,9 +574,11 @@ class FolderPassTUI:
         ]
         off_extra = sum(1 + len(lbl) for lbl, _act in off_chips)
 
-        # Show the real URL openly, trimming smoothly only on very narrow terminals.
+        # Show the real URL openly; if narrow, visually trim "https://" before adding ellipsis (copy still uses full URL).
         max_url_text = max(12, width - brand_vis - pin_len - off_extra - 7)
         url_disp = self._mcp_url
+        if len(url_disp) > max_url_text and url_disp.startswith("https://"):
+            url_disp = url_disp[len("https://") :]
         if len(url_disp) > max_url_text:
             url_disp = url_disp[: max_url_text - 1] + "…"
         url_lbl = f" {url_disp} "
@@ -514,7 +589,11 @@ class FolderPassTUI:
             brand = f" {dot} {_CYAN}{_BOLD}FP{_RESET}{_BG_HEADER}"
             brand_vis = _visible_len(brand)
             max_url_text = max(10, width - brand_vis - pin_len - off_extra - 7)
-            url_disp = self._mcp_url if len(self._mcp_url) <= max_url_text else (self._mcp_url[: max_url_text - 1] + "…")
+            url_disp = self._mcp_url
+            if len(url_disp) > max_url_text and url_disp.startswith("https://"):
+                url_disp = url_disp[len("https://") :]
+            if len(url_disp) > max_url_text:
+                url_disp = url_disp[: max_url_text - 1] + "…"
             url_lbl = f" {url_disp} "
             url_len = len(url_lbl)
             right_vis = url_len + 1 + pin_len + off_extra + 1
@@ -762,54 +841,143 @@ class FolderPassTUI:
             return [""] * top_pad + card
         return card
 
+    def _build_health_panel(self, width: int, start_row: int) -> list[str]:
+        """Compact expandable Connection & Ping Health drawer anchored above the footer."""
+        snaps = self._health_snapshots()
+        quiet_total = self._health.total_quiet_heartbeats() if self._health is not None else 0
+        close_lbl = " [h] Close "
+        hdr_left = f" {_CYAN}{_BOLD}Connection & Ping Health{_RESET}{_BG_HEALTH}  {_GRAY}({quiet_total} quiet heartbeats absorbed){_RESET}{_BG_HEALTH}"
+        hdr_left_vis = _visible_len(hdr_left)
+        gap = max(1, width - hdr_left_vis - len(close_lbl) - 1)
+        c1 = hdr_left_vis + gap + 1
+        c2 = c1 + len(close_lbl) - 1
+        if c2 <= width:
+            self._action_hitmap.append((start_row, c1, c2, "toggle_health"))
+        hdr_rem = max(0, width - c2)
+        lines = [
+            _clip_ansi(
+                f"{_BG_HEALTH}{hdr_left}{' ' * gap}{_BG_CHIP}{close_lbl}{_RESET}{_BG_HEALTH}{' ' * hdr_rem}{_RESET}",
+                width,
+            )
+        ]
+
+        if not snaps:
+            msg = f"  {_GRAY}○ Waiting for MCP clients on primary tunnel, Cloudflare, or Local/LAN…{_RESET}{_BG_HEALTH}"
+            pad = max(0, width - _visible_len(msg))
+            lines.append(_clip_ansi(f"{_BG_HEALTH}{msg}{' ' * pad}{_RESET}", width))
+            return lines
+
+        for s in snaps[:5]:
+            dot_col = _GREEN if s.status == "healthy" else (_RED if s.status == "error" else _YELLOW)
+            st_lbl = "OK" if s.status == "healthy" else ("ERR" if s.status == "error" else "IDLE")
+            client_part = f" {_WHITE}{s.client_name}{_RESET}{_BG_HEALTH}" if s.client_name else ""
+            ip_part = f" {_GRAY}({s.peer_ip}){_RESET}{_BG_HEALTH}" if s.peer_ip and s.kind in ("local", "lan") else ""
+            rtt_part = f"  {_GRAY}{int(round(s.last_ms))}ms{_RESET}{_BG_HEALTH}" if s.last_ms is not None else ""
+            method_part = f"  {_GRAY}{s.last_method}{_RESET}{_BG_HEALTH}" if s.last_method else ""
+            counts_part = f"  {_CYAN}{s.tool_calls} tools{_RESET}{_BG_HEALTH} {_GRAY}· {s.quiet_heartbeats} pings{_RESET}{_BG_HEALTH}"
+            err_part = f"  {_RED}{s.last_error[:36]}{_RESET}{_BG_HEALTH}" if s.last_error else ""
+            row = (
+                f"  {dot_col}●{_RESET}{_BG_HEALTH} {_BOLD}{s.label:<10}{_RESET}{_BG_HEALTH}"
+                f" {dot_col}{st_lbl:<4}{_RESET}{_BG_HEALTH}"
+                f" {_GRAY}{s.age_text:>4}{_RESET}{_BG_HEALTH}"
+                f"{client_part}{ip_part}{rtt_part}{method_part}{counts_part}{err_part}"
+            )
+            pad = max(0, width - _visible_len(row))
+            lines.append(_clip_ansi(f"{_BG_HEALTH}{row}{' ' * pad}{_RESET}", width))
+        return lines
+
     def _build_footer_bar(self, width: int, footer_row: int) -> str:
-        """Single crisp footer bar: live status on left, non-redundant clickable keys (or toast) on right."""
+        """Single crisp footer bar: live per-channel ping health on left, clickable keys on right."""
         if self._select_mode:
             msg = " SELECT MODE — drag to highlight & Ctrl+Shift+C  │  Press [m] for clicks "
             clipped = _clip_ansi(msg, width)
             pad = max(0, width - _visible_len(clipped))
             return f"{_BG_SELECT_BAR}{clipped}{' ' * pad}{_RESET}"
 
-        scroll_lbl = "LIVE" if self._scroll_from_bottom == 0 else f"↑{self._scroll_from_bottom}"
-        scroll_dot = f"{_GREEN}●{_RESET}" if self._scroll_from_bottom == 0 else f"{_YELLOW}▲{_RESET}"
-        filt_lbl = f" {_YELLOW}FILTER{_RESET}{_BG_FOOTER}" if self._hide_noise else ""
+        vis_count = self._visible_event_count()
+        raw_lbl = f" {_YELLOW}RAW{_RESET}{_BG_FOOTER}" if not self._hide_noise else ""
         status_msg, status_tone = self._active_status()
         status_part = ""
         if status_msg:
             tone_col = _GREEN if status_tone == "ok" else (_YELLOW if status_tone == "warn" else _CYAN)
             status_part = f"  {_GRAY}│{_RESET}{_BG_FOOTER} {tone_col}{status_msg}{_RESET}{_BG_FOOTER}"
-        left = (
-            f" {scroll_dot}{_BG_FOOTER} {_BOLD}{scroll_lbl}{_RESET}{_BG_FOOTER} "
-            f"{_GRAY}({len(self._events)}){_RESET}{_BG_FOOTER}{filt_lbl}{status_part}"
-        )
 
-        # Only unique actions here — URL & PIN live in top bar, banner shows when empty/cleared.
-        items = [
-            ("toggle_select", "[m]", "Select"),
-            ("toggle_filter", "[f]", "Filter"),
-            ("toggle_all", "[a]", "Expand"),
-            ("undo", "[u]", "Undo"),
-            ("clear", "[c]", "Clear"),
-        ]
-        compact = width < 82
+        # Build right shortcuts first so we know exact space available for the live health strip.
+        items: list[tuple[str, str, str]] = []
+        if self._health is not None:
+            items.append(("toggle_health", "[h]", "Health"))
+        items.extend(
+            [
+                ("toggle_select", "[m]", "Select"),
+                ("toggle_filter", "[f]", "Filter"),
+                ("toggle_all", "[a]", "Expand"),
+                ("undo", "[u]", "Undo"),
+                ("clear", "[c]", "Clear"),
+            ]
+        )
+        compact = width < 92
         sep_str = " " if compact else "  "
         joiner = "" if compact else " "
 
-        # Reserve space for shortcuts on the right so they stay clickable even when a toast is shown.
         chosen: list[tuple[str, str, str, str]] = []
         used = 0
         for action, key_lbl, name_lbl in items:
             seg = f"{key_lbl}{joiner}{name_lbl}"
             need = len(seg) + (len(sep_str) if chosen else 0)
-            if used + need > max(0, width - 18):
+            if used + need > max(0, width - 22):
                 break
             chosen.append((action, key_lbl, name_lbl, seg))
             used += need
 
-        max_left = max(12, width - used - 3)
+        max_left = max(14, width - used - 3)
+        left_action = ""
+        left_click_len = 0
+
+        if self._scroll_from_bottom > 0:
+            base_left = f" {_YELLOW}▲{_RESET}{_BG_FOOTER} {_BOLD}↑{self._scroll_from_bottom}{_RESET}{_BG_FOOTER} {_GRAY}({vis_count}){_RESET}{_BG_FOOTER}"
+            left_action = "jump_live"
+            left_click_len = _visible_len(base_left)
+        elif self._health is not None:
+            snaps = self._health_snapshots()
+            left_action = "toggle_health"
+            if not snaps:
+                if vis_count > 0:
+                    base_left = f" {_GREEN}●{_RESET}{_BG_FOOTER} {_BOLD}LIVE{_RESET}{_BG_FOOTER} {_GRAY}({vis_count}){_RESET}{_BG_FOOTER}"
+                else:
+                    base_left = f" {_GRAY}○{_RESET}{_BG_FOOTER} {_GRAY}IDLE{_RESET}{_BG_FOOTER} {_GRAY}({vis_count}){_RESET}{_BG_FOOTER}"
+            else:
+                count_str = f" {_GRAY}({vis_count}){_RESET}{_BG_FOOTER}"
+                avail_for_pills = max(12, max_left - _visible_len(count_str) - _visible_len(raw_lbl) - (18 if status_part else 0))
+                pills: list[str] = []
+                used_p = 1
+                hidden = 0
+                for s in snaps:
+                    dot_col = _GREEN if s.status == "healthy" else (_RED if s.status == "error" else _YELLOW)
+                    age_part = f" {_GRAY}{s.age_text}{_RESET}{_BG_FOOTER}" if s.status != "error" else f" {_RED}ERR{_RESET}{_BG_FOOTER}"
+                    pill = f"{dot_col}●{_RESET}{_BG_FOOTER} {_BOLD}{s.label}{_RESET}{_BG_FOOTER}{age_part}"
+                    sep_p = f" {_GRAY}·{_RESET}{_BG_FOOTER} " if pills else ""
+                    add_len = _visible_len(sep_p) + _visible_len(pill)
+                    if pills and used_p + add_len > avail_for_pills:
+                        hidden += 1
+                        continue
+                    pills.append(sep_p + pill)
+                    used_p += add_len
+                if hidden > 0:
+                    pills.append(f" {_GRAY}+{hidden}{_RESET}{_BG_FOOTER}")
+                base_left = " " + "".join(pills) + count_str
+            left_click_len = _visible_len(base_left)
+        else:
+            base_left = f" {_GREEN}●{_RESET}{_BG_FOOTER} {_BOLD}LIVE{_RESET}{_BG_FOOTER} {_GRAY}({vis_count}){_RESET}{_BG_FOOTER}"
+
+        left = f"{base_left}{raw_lbl}{status_part}"
         if _visible_len(left) > max_left:
             left = _clip_ansi(left, max_left) + _BG_FOOTER
         left_vis = _visible_len(left)
+
+        if left_action and left_click_len > 0:
+            c2_l = min(left_vis, left_click_len)
+            if c2_l >= 2:
+                self._action_hitmap.append((footer_row, 1, c2_l, left_action))
 
         gap = max(1, width - left_vis - used - 1)
         out = [f"{_BG_FOOTER}{left}{' ' * gap}"]
@@ -847,7 +1015,11 @@ class FolderPassTUI:
             prefix = f"{nested_prefix}{bg}{arrow}{bg} {idx_part}{ev.tag_color}{ev.tag}{_RESET}{bg} "
         else:
             eid_str = f"#{ev.event_id}" if ev.event_id > 0 else "  "
-            prefix = f"{bg}{_GRAY}{ev.ts} {eid_str:>3}{_RESET}{bg} {arrow}{bg} {ev.tag_color}{ev.tag}{_RESET}{bg} "
+            src_part = ""
+            if ev.source_label:
+                scol = ev.source_color or _GRAY
+                src_part = f"{scol}{ev.source_label}{_RESET}{bg} "
+            prefix = f"{bg}{_GRAY}{ev.ts} {eid_str:>3}{_RESET}{bg} {arrow}{bg} {ev.tag_color}{ev.tag}{_RESET}{bg} {src_part}"
         prefix_vis = _visible_len(prefix)
 
         file_c1 = -1
@@ -868,6 +1040,9 @@ class FolderPassTUI:
         if ev.meta:
             parts.append(f"  {_GRAY}{ev.meta}{_RESET}{bg}")
 
+        if ev.repeat_count > 1:
+            parts.append(f"  {_CYAN}×{ev.repeat_count}{_RESET}{bg}")
+
         if ev.expanded and ev.expandable:
             cur_vis = _visible_len("".join(parts))
             copy_lbl = " copy "
@@ -886,7 +1061,7 @@ class FolderPassTUI:
         """Build flattened display rows: `(line, hit_event, file_c1, file_c2, copy_c1, copy_c2, owner)`."""
         rows: list[tuple[str, TuiEvent | None, int, int, int, int, TuiEvent | None]] = []
         for ev in self._events:
-            if self._hide_noise and ev.tag.strip() in ("Probe", "Close", "Event"):
+            if self._hide_noise and self._is_event_noise(ev):
                 continue
             hdr_line, file_c1, file_c2, copy_c1, copy_c2 = self._format_event_header(ev, sticky=False)
             if ev.row_bg:
@@ -926,11 +1101,22 @@ class FolderPassTUI:
         active_bars = [e for e in exps if e.state in ("starting", "active", "error")]
         header_rows = 1 + len(active_bars)
         body_start_row = header_rows + 1
-        body_h = max(1, height - header_rows - 1)
 
         self._row_hitmap.clear()
         self._action_hitmap.clear()
         self._jump_pill_hit = None
+
+        health_lines: list[str] = []
+        avail_after_header = max(1, height - header_rows - 1)
+        if self._show_health and self._health is not None and avail_after_header >= 4:
+            est_rows = 1 + max(1, min(5, len(self._health_snapshots())))
+            health_start_row = body_start_row + max(1, avail_after_header - est_rows)
+            health_lines = self._build_health_panel(width, health_start_row)
+            # Re-align start_row if actual line count differs
+            if len(health_lines) > avail_after_header - 1:
+                health_lines = health_lines[: max(0, avail_after_header - 1)]
+
+        body_h = max(1, avail_after_header - len(health_lines))
 
         out: list[str] = ["\033[H"]
         out.append(f"{self._build_header_bar(width, exps)}\033[K\r\n")
@@ -979,7 +1165,10 @@ class FolderPassTUI:
                 else:
                     out.append("\033[K\r\n")
 
-        footer_row = body_start_row + body_h
+        for hline in health_lines:
+            out.append(f"{hline}{_RESET}\033[K\r\n")
+
+        footer_row = body_start_row + body_h + len(health_lines)
         out.append(f"{self._build_footer_bar(width, footer_row)}\033[K")
         return "".join(out)
 
@@ -1064,6 +1253,12 @@ class FolderPassTUI:
                 self._dirty.set()
                 continue
             if buf.startswith("\033"):
+                if len(buf) == 1:
+                    with self._lock:
+                        if self._show_health:
+                            self._show_health = False
+                            self._dirty.set()
+                            return ""
                 if len(buf) < 16 and not any(c in buf[1:] for c in "mM~ABCD"):
                     return buf
                 buf = buf[1:]
@@ -1080,6 +1275,8 @@ class FolderPassTUI:
                 "Y": "copy_url",
                 "p": "copy_pin",
                 "P": "copy_pin",
+                "h": "toggle_health",
+                "H": "toggle_health",
                 "m": "toggle_select",
                 "M": "toggle_select",
                 "a": "toggle_all",
@@ -1125,6 +1322,8 @@ class FolderPassTUI:
         buf = ""
         last_size = shutil.get_terminal_size((100, 24))
         last_mouse_on = True
+        last_health_tick = time.monotonic()
+        last_health_sig = self._health_signature()
         prev_winch = None
 
         def _on_winch(_signum: int, _frame: Any) -> None:
@@ -1157,10 +1356,17 @@ class FolderPassTUI:
 
                 with self._lock:
                     want_mouse = not self._select_mode
-                    if self._status_msg and self._status_expires_at > 0 and time.monotonic() >= self._status_expires_at:
+                    now_m = time.monotonic()
+                    if self._status_msg and self._status_expires_at > 0 and now_m >= self._status_expires_at:
                         self._status_msg = ""
                         self._status_expires_at = 0.0
                         self._dirty.set()
+                    if self._health is not None and (now_m - last_health_tick) >= 1.0:
+                        last_health_tick = now_m
+                        cur_sig = self._health_signature()
+                        if cur_sig != last_health_sig:
+                            last_health_sig = cur_sig
+                            self._dirty.set()
 
                 if want_mouse != last_mouse_on:
                     sys.stdout.write(_MOUSE_ON if want_mouse else _MOUSE_OFF)

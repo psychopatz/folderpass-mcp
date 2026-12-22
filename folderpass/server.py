@@ -22,6 +22,7 @@ from .config import ServerSettings, WorkspaceConfigLoader
 from .console import TerminalActivityLogger
 from .elevation import NativeElevator
 from .exposure import ExposureManager
+from .health import IngressHealthTracker, IngressIdentity, classify_ingress
 from .mcp_bridge import McpBridge, parse_mcp_servers_from_file
 from .oauth import OAuthStore, normalize_host, validate_redirect_uri
 from .redactor import SecretRedactor
@@ -187,6 +188,7 @@ class FolderPassContext:
             enabled=settings.enable_snapshots,
         )
         self.audit = AuditLogger(state_dir=settings.state_dir)
+        self.health = IngressHealthTracker()
         self.console = TerminalActivityLogger(redactor=self.redactor, config_loader=self.config_loader)
         self.oauth = OAuthStore(
             pin=settings.pin,
@@ -280,8 +282,26 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
     def ctx(self) -> FolderPassContext:
         return self.server.ctx  # type: ignore[attr-defined]
 
+    def _ingress_identity(self) -> IngressIdentity:
+        raw_path = urlparse(getattr(self, "path", "/") or "/").path or "/"
+        peer_ip = str((self.client_address[0] if self.client_address else "") or "")
+        req_host = normalize_host(self._request_host())
+        local_snap = self.ctx.exposure.snapshot("local")
+        local_lan_ip = local_snap.host if local_snap.is_active else ""
+        return classify_ingress(
+            path=raw_path,
+            peer_ip=peer_ip,
+            request_host=req_host,
+            active_cloudflare_hosts=self.ctx.exposure.active_hosts(),
+            local_lan_ip=local_lan_ip,
+        )
+
     def log_message(self, format: str, *args: Any) -> None:
         # Never print query strings or embedded local tokens in logs.
+        if getattr(self, "_rpc_logged", False):
+            self._rpc_logged = False
+            self._logged_tool_call = False
+            return
         raw_path = urlparse(getattr(self, "path", "/") or "/").path or "/"
         clean_path = _redact_log_path(raw_path)
         status = str(args[1]) if len(args) > 1 else "-"
@@ -297,7 +317,52 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             self._logged_tool_call = False
             return
         self._logged_tool_call = False
-        self.ctx.console.log_http(method, clean_path, status)
+
+        ident = self._ingress_identity()
+        try:
+            status_int = int(status)
+        except ValueError:
+            status_int = 0
+
+        is_noise = False
+        if is_mcp_path:
+            if method == "OPTIONS" and status == "204":
+                is_noise = True
+                self.ctx.health.record(ident, method="OPTIONS", status_code=204, ok=True, quiet=True)
+            elif method == "GET" and status == "405":
+                is_noise = True
+                self.ctx.health.record(ident, method="GET probe", status_code=405, ok=True, quiet=True)
+            elif method == "DELETE" and status == "200":
+                is_noise = True
+                self.ctx.health.record(ident, method="DELETE", status_code=200, ok=True, quiet=True)
+            elif method == "HEAD" and status == "200":
+                is_noise = True
+                self.ctx.health.record(ident, method="HEAD", status_code=200, ok=True, quiet=True)
+            elif method == "HEAD" and status == "401":
+                is_noise = True
+            elif status_int >= 400:
+                self.ctx.health.record(
+                    ident,
+                    method=f"{method} {clean_path}",
+                    status_code=status_int,
+                    ok=False,
+                    error=f"HTTP {status_int}",
+                )
+        elif method == "OPTIONS" and status == "204":
+            is_noise = True
+
+        if is_noise and not self.ctx.settings.verbose_http and self.ctx.console._tui is None:
+            # In plain stdout mode without --verbose-http, suppress routine preflight/probe noise.
+            return
+
+        self.ctx.console.log_http(
+            method,
+            clean_path,
+            status,
+            source_label=ident.label if is_mcp_path else "",
+            source_kind=ident.kind if is_mcp_path else "",
+            is_noise=is_noise and not self.ctx.settings.verbose_http,
+        )
 
     def _request_host(self) -> str:
         raw_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
@@ -326,6 +391,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
         )
         self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
+        self.send_header("Access-Control-Max-Age", "7200")
 
     def _send_bytes(
         self,
@@ -583,6 +649,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                         "state": exp_snap.state,
                     },
                     "dynamic_exposures": all_exps,
+                    "health": self.ctx.health.to_public_dict(),
                 },
             )
             return
@@ -903,12 +970,16 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _handle_mcp_rpc(self) -> None:
+        t_req = time.monotonic()
+        ident = self._ingress_identity()
         raw = self._read_body_or_error()
         if raw is None:
+            self.ctx.health.record(ident, method="rpc", status_code=400, ok=False, error="Body read error")
             return
         try:
             req = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.ctx.health.record(ident, method="rpc", status_code=400, ok=False, error="JSON parse error")
             self.ctx.audit.log(
                 "mcp_parse_error",
                 ok=False,
@@ -923,6 +994,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if not isinstance(req, dict):
+            self.ctx.health.record(ident, method="rpc", status_code=400, ok=False, error="Invalid JSON-RPC request")
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
@@ -931,6 +1003,26 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
 
         session_id = self.headers.get("Mcp-Session-Id") or secrets.token_hex(12)
         if "id" not in req or req["id"] is None:
+            notif_method = str(req.get("method") or "notification")
+            elapsed_ms = (time.monotonic() - t_req) * 1000.0
+            self.ctx.health.record(
+                ident,
+                method=notif_method,
+                status_code=202,
+                ok=True,
+                duration_ms=elapsed_ms,
+                quiet=True,
+            )
+            self._rpc_logged = True
+            self.ctx.console.log_rpc_event(
+                "event",
+                source_label=ident.label,
+                source_kind=ident.kind,
+                summary=notif_method,
+                meta=f"{int(round(elapsed_ms))}ms",
+                is_noise=not self.ctx.settings.verbose_http,
+                coalesce_key=f"event:{ident.channel_id}:{notif_method}",
+            )
             self._send_bytes(
                 HTTPStatus.ACCEPTED,
                 b"",
@@ -944,6 +1036,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         if params is None:
             params = {}
         if not isinstance(params, dict):
+            self.ctx.health.record(ident, method=method or "rpc", status_code=200, ok=False, error="Invalid params")
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -957,6 +1050,10 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if method == "initialize":
             client_proto = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+            client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            c_name = str(client_info.get("name") or "").strip()
+            c_ver = str(client_info.get("version") or "").strip()
+            client_disp = f"{c_name} v{c_ver}" if (c_name and c_ver) else (c_name or "MCP client")
             result: dict[str, Any] = {
                 "protocolVersion": client_proto,
                 "capabilities": {"tools": {"listChanged": False}},
@@ -969,14 +1066,79 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                     "failures on MCP clients. Never nest `batch_ops` or call `run_sudo_command` inside `batch_ops`."
                 ),
             }
+            elapsed_ms = (time.monotonic() - t_req) * 1000.0
+            self.ctx.health.record(
+                ident,
+                method="initialize",
+                status_code=200,
+                ok=True,
+                duration_ms=elapsed_ms,
+                client_name=c_name or client_disp,
+            )
+            self._rpc_logged = True
+            self.ctx.console.log_rpc_event(
+                "connect",
+                source_label=ident.label,
+                source_kind=ident.kind,
+                summary=f"{client_disp} connected",
+                meta=f"{int(round(elapsed_ms))}ms",
+                is_noise=False,
+                coalesce_key=f"connect:{ident.channel_id}:{client_disp}",
+            )
         elif method == "ping":
             result = {}
+            elapsed_ms = (time.monotonic() - t_req) * 1000.0
+            self.ctx.health.record(
+                ident,
+                method="ping",
+                status_code=200,
+                ok=True,
+                duration_ms=elapsed_ms,
+                quiet=True,
+            )
+            self._rpc_logged = True
+            self.ctx.console.log_rpc_event(
+                "ping",
+                source_label=ident.label,
+                source_kind=ident.kind,
+                summary="ping",
+                meta=f"{int(round(elapsed_ms))}ms",
+                is_noise=not self.ctx.settings.verbose_http,
+                coalesce_key=f"ping:{ident.channel_id}",
+            )
         elif method == "tools/list":
-            result = {"tools": self.ctx.tools.list_tool_schemas()}
+            tools_list = self.ctx.tools.list_tool_schemas()
+            result = {"tools": tools_list}
+            elapsed_ms = (time.monotonic() - t_req) * 1000.0
+            self.ctx.health.record(
+                ident,
+                method="tools/list",
+                status_code=200,
+                ok=True,
+                duration_ms=elapsed_ms,
+                quiet=True,
+            )
+            self._rpc_logged = True
+            self.ctx.console.log_rpc_event(
+                "sync",
+                source_label=ident.label,
+                source_kind=ident.kind,
+                summary=f"tools/list ({len(tools_list)} tools)",
+                meta=f"{int(round(elapsed_ms))}ms",
+                is_noise=not self.ctx.settings.verbose_http,
+                coalesce_key=f"sync:{ident.channel_id}",
+            )
         elif method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments")
             if tool_args is not None and not isinstance(tool_args, dict):
+                self.ctx.health.record(
+                    ident,
+                    method=f"tools/call:{tool_name}",
+                    status_code=200,
+                    ok=False,
+                    error="Tool arguments must be an object",
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -991,12 +1153,37 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             content_blocks, log_text, is_error = self.ctx.tools.execute_content(tool_name, tool_args)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             self._logged_tool_call = True
-            self.ctx.console.log_tool_call(tool_name, tool_args, log_text, is_error, elapsed_ms)
+            self._rpc_logged = True
+            self.ctx.health.record(
+                ident,
+                method=f"tools/call:{tool_name}",
+                status_code=200,
+                ok=not is_error,
+                duration_ms=elapsed_ms,
+                is_tool_call=True,
+                error=(log_text.splitlines()[0][:120] if is_error and log_text else ""),
+            )
+            self.ctx.console.log_tool_call(
+                tool_name,
+                tool_args,
+                log_text,
+                is_error,
+                elapsed_ms,
+                source_label=ident.label,
+                source_kind=ident.kind,
+            )
             result = {
                 "content": content_blocks,
                 "isError": is_error,
             }
         else:
+            self.ctx.health.record(
+                ident,
+                method=method or "unknown",
+                status_code=200,
+                ok=False,
+                error=f"Method not found: {method}",
+            )
             self._send_json(
                 HTTPStatus.OK,
                 {

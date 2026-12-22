@@ -64,6 +64,21 @@ _BATCH_STYLES: dict[str, tuple[str, str, str]] = {
 _FG_DEL = "\033[38;5;217m"
 _FG_ADD = "\033[38;5;157m"
 
+_SOURCE_COLORS: dict[str, str] = {
+    "web": _BLUE,
+    "cloudflare": _CYAN,
+    "local": _GREEN,
+    "lan": _YELLOW,
+}
+
+
+def _source_color(kind: str) -> str:
+    return _SOURCE_COLORS.get(str(kind or "").strip().lower(), _GRAY)
+
+
+def _is_mcp_clean_path(clean_path: str) -> bool:
+    return clean_path == "/mcp" or (clean_path.startswith("/local/") and clean_path.endswith("/mcp"))
+
 # Vibrant Tokyo-Night-inspired syntax palette (fast single-pass regex highlighter)
 _SYN_COMMENT = "\033[3;38;5;245m"
 _SYN_STRING = "\033[38;5;114m"
@@ -336,41 +351,135 @@ class TerminalActivityLogger:
         mid = "\n".join(self._c(_BORDER, "│ ") + ln for ln in body_lines)
         return f"{top}\n{mid}\n{bottom}\n"
 
-    def format_http(self, method: str, clean_path: str, status: str) -> str:
+    def format_http(
+        self,
+        method: str,
+        clean_path: str,
+        status: str,
+        *,
+        source_label: str = "",
+        source_kind: str = "",
+    ) -> str:
         ts = self._c(_GRAY, datetime.now().strftime("%H:%M:%S"))
-        if clean_path == "/mcp" and method == "GET" and status == "405":
-            return f"{ts} {self._c(_GRAY, '· Probe ')} {self._c(_GRAY, 'GET /mcp -> 405 (SSE ok)')}\n"
-        if clean_path == "/mcp" and method == "DELETE" and status in ("200", "401"):
-            return f"{ts} {self._c(_GRAY, '· Close ')} {self._c(_GRAY, 'DELETE /mcp (session end)')}\n"
-        if clean_path == "/mcp" and method == "POST" and status == "202":
-            return f"{ts} {self._c(_GRAY, '· Event ')} {self._c(_GRAY, 'POST /mcp -> 202 (ack)')}\n"
+        src = f"{self._c(_source_color(source_kind), source_label)} " if source_label else ""
+        is_mcp = _is_mcp_clean_path(clean_path)
+        if is_mcp and method == "OPTIONS" and status == "204":
+            return f"{ts} {self._c(_GRAY, '· CORS  ')} {src}{self._c(_GRAY, f'OPTIONS {clean_path} -> 204')}\n"
+        if is_mcp and method == "GET" and status == "405":
+            return f"{ts} {self._c(_GRAY, '· Probe ')} {src}{self._c(_GRAY, f'GET {clean_path} -> 405 (SSE ok)')}\n"
+        if is_mcp and method == "DELETE" and status in ("200", "401"):
+            return f"{ts} {self._c(_GRAY, '· Close ')} {src}{self._c(_GRAY, f'DELETE {clean_path} (session end)')}\n"
+        if is_mcp and method == "POST" and status == "202":
+            return f"{ts} {self._c(_GRAY, '· Event ')} {src}{self._c(_GRAY, f'POST {clean_path} -> 202 (ack)')}\n"
         if clean_path.startswith(("/oauth", "/authorize", "/token", "/register", "/.well-known")):
             color = _GREEN if status.startswith("2") else _YELLOW
             return f"{ts} {self._c(color, '· Auth  ')} {method} {clean_path} -> {self._c(color, status)}\n"
         color = _RED if status.startswith(("4", "5")) else _GRAY
-        return f"{ts} {self._c(color, '· HTTP  ')} {method} {clean_path} -> {self._c(color, status)}\n"
+        return f"{ts} {self._c(color, '· HTTP  ')} {src}{method} {clean_path} -> {self._c(color, status)}\n"
 
-    def log_http(self, method: str, clean_path: str, status: str) -> None:
+    def log_http(
+        self,
+        method: str,
+        clean_path: str,
+        status: str,
+        *,
+        source_label: str = "",
+        source_kind: str = "",
+        is_noise: bool = False,
+    ) -> None:
         try:
             if self._tui is not None:
                 ts = datetime.now().strftime("%H:%M:%S")
-                if clean_path == "/mcp" and method == "GET" and status == "405":
-                    ev = TuiEvent(0, ts, "Probe ", _GRAY, "GET /mcp -> 405 (SSE ok)")
-                elif clean_path == "/mcp" and method == "DELETE" and status in ("200", "401"):
-                    ev = TuiEvent(0, ts, "Close ", _GRAY, "DELETE /mcp (session end)")
-                elif clean_path == "/mcp" and method == "POST" and status == "202":
-                    ev = TuiEvent(0, ts, "Event ", _GRAY, "POST /mcp -> 202 (ack)")
+                src_col = _source_color(source_kind)
+                is_mcp = _is_mcp_clean_path(clean_path)
+                ckey = f"http:{source_label}:{method}:{clean_path}:{status}" if is_noise else ""
+                if is_mcp and method == "OPTIONS" and status == "204":
+                    ev = TuiEvent(
+                        0, ts, "CORS  ", _GRAY, f"OPTIONS {clean_path} -> 204",
+                        source_label=source_label, source_color=src_col, is_noise=True, coalesce_key=ckey,
+                    )
+                elif is_mcp and method == "GET" and status == "405":
+                    ev = TuiEvent(
+                        0, ts, "Probe ", _GRAY, f"GET {clean_path} -> 405 (SSE ok)",
+                        source_label=source_label, source_color=src_col, is_noise=True, coalesce_key=ckey,
+                    )
+                elif is_mcp and method == "DELETE" and status in ("200", "401"):
+                    ev = TuiEvent(
+                        0, ts, "Close ", _GRAY, f"DELETE {clean_path} (session end)",
+                        source_label=source_label, source_color=src_col, is_noise=is_noise, coalesce_key=ckey,
+                    )
+                elif is_mcp and method == "POST" and status == "202":
+                    ev = TuiEvent(
+                        0, ts, "Event ", _GRAY, f"POST {clean_path} -> 202 (ack)",
+                        source_label=source_label, source_color=src_col, is_noise=True, coalesce_key=ckey,
+                    )
                 elif clean_path.startswith(("/oauth", "/authorize", "/token", "/register", "/.well-known")):
                     col = _GREEN if status.startswith("2") else _YELLOW
-                    ev = TuiEvent(0, ts, "Auth  ", col, f"{method} {clean_path} -> {status}")
+                    ev = TuiEvent(
+                        0, ts, "Auth  ", col, f"{method} {clean_path} -> {status}",
+                        source_label=source_label, source_color=src_col, is_noise=is_noise,
+                    )
                 else:
                     col = _RED if status.startswith(("4", "5")) else _GRAY
-                    ev = TuiEvent(0, ts, "HTTP  ", col, f"{method} {clean_path} -> {status}")
+                    ev = TuiEvent(
+                        0, ts, "HTTP  ", col, f"{method} {clean_path} -> {status}",
+                        source_label=source_label, source_color=src_col, is_noise=is_noise, coalesce_key=ckey,
+                    )
                 self._tui.push_event(ev)
                 return
-            rendered = self.format_http(method, clean_path, status)
+            rendered = self.format_http(
+                method, clean_path, status, source_label=source_label, source_kind=source_kind
+            )
             with self._lock:
                 sys.stdout.write(rendered)
+                sys.stdout.flush()
+        except Exception:
+            pass
+
+    def log_rpc_event(
+        self,
+        kind: str,
+        *,
+        source_label: str = "",
+        source_kind: str = "",
+        summary: str = "",
+        meta: str = "",
+        is_noise: bool = False,
+        coalesce_key: str = "",
+    ) -> None:
+        """Log structured MCP lifecycle/sync/ping RPC activity cleanly."""
+        tag_map = {
+            "connect": ("Conn  ", _GREEN),
+            "sync": ("Sync  ", _GRAY),
+            "ping": ("Ping  ", _GRAY),
+            "event": ("Event ", _GRAY),
+        }
+        tag, tag_col = tag_map.get(kind, ("RPC   ", _GRAY))
+        try:
+            if self._tui is not None:
+                ts = datetime.now().strftime("%H:%M:%S")
+                ev = TuiEvent(
+                    0,
+                    ts,
+                    tag,
+                    tag_col,
+                    summary,
+                    meta=meta,
+                    source_label=source_label,
+                    source_color=_source_color(source_kind),
+                    is_noise=is_noise,
+                    coalesce_key=coalesce_key,
+                )
+                self._tui.push_event(ev)
+                return
+            if is_noise:
+                return
+            ts_c = self._c(_GRAY, datetime.now().strftime("%H:%M:%S"))
+            src = f"{self._c(_source_color(source_kind), source_label)} " if source_label else ""
+            meta_part = f"  {self._c(_GRAY, meta)}" if meta else ""
+            line = f"{ts_c} {self._c(tag_col, '· ' + tag)} {src}{summary}{meta_part}\n"
+            with self._lock:
+                sys.stdout.write(line)
                 sys.stdout.flush()
         except Exception:
             pass
@@ -942,15 +1051,20 @@ class TerminalActivityLogger:
         result_text: str,
         is_error: bool,
         duration_ms: float,
+        *,
+        source_label: str = "",
+        source_kind: str = "",
     ) -> None:
         try:
             with self._lock:
                 self._seq += 1
                 eid = self._seq
                 if self._tui is not None:
-                    self._tui.push_event(
-                        self._build_tui_event(eid, tool_name, args, result_text, is_error, duration_ms)
-                    )
+                    ev = self._build_tui_event(eid, tool_name, args, result_text, is_error, duration_ms)
+                    if source_label:
+                        ev.source_label = source_label
+                        ev.source_color = _source_color(source_kind)
+                    self._tui.push_event(ev)
                     return
                 rendered = self._build_tool_view(
                     eid, tool_name, args, result_text, is_error, duration_ms, full=False

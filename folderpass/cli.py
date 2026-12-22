@@ -143,6 +143,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             redact_secrets=settings.redact_secrets,
             enable_snapshots=settings.enable_snapshots,
             exposure_manager=ctx.exposure,
+            health_tracker=ctx.health,
         )
         ctx.console.attach_tui(tui)
         srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
