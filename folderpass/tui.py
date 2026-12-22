@@ -353,7 +353,7 @@ class FolderPassTUI:
             with self._lock:
                 if ok:
                     if auth_mode == "path":
-                        msg = f"{snap.label} ready — Copied URL for MCP SuperAssistant"
+                        msg = f"{snap.label} ready — Copied URL (usable on this PC & LAN)"
                     else:
                         msg = f"{snap.label} ready — Copied URL (click Key for Bearer)"
                     self._set_status(msg, tone="ok", ttl_sec=5.0)

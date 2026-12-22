@@ -15,6 +15,9 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 
+from .config import PIN_ALPHABET
+
+
 def normalize_host(raw: str) -> str:
     """Normalize a Host / X-Forwarded-Host header value to lowercase hostname without port."""
     if not isinstance(raw, str):
@@ -343,10 +346,13 @@ class OAuthStore:
         label: str = "exposure",
         mode: str = "bearer",
     ) -> str:
-        """Mint a 256-bit RAM-only token isolated by mode ('bearer' or 'local_path')."""
+        """Mint a RAM-only token isolated by mode ('bearer' or 'local_path')."""
         norm_mode = "local_path" if mode == "local_path" else "bearer"
-        prefix = "fp_loc_" if norm_mode == "local_path" else "fp_exp_"
-        token = prefix + secrets.token_urlsafe(32)
+        if norm_mode == "local_path":
+            # Short, unambiguous alphanumeric token (~46 bits, RAM-only, LAN-only) so it is readable on other LAN PCs.
+            token = "".join(secrets.choice(PIN_ALPHABET) for _ in range(8))
+        else:
+            token = "fp_exp_" + secrets.token_urlsafe(32)
         with self._lock:
             self._ephemeral_tokens[token] = {
                 "allowed_host": normalize_host(allowed_host),

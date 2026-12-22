@@ -118,7 +118,8 @@ class ExposureRegistryAndAuthTests(unittest.TestCase):
             local_tok = store.mint_ephemeral_token(allowed_host="127.0.0.1", mode="local_path")
 
             self.assertTrue(bearer_tok.startswith("fp_exp_"))
-            self.assertTrue(local_tok.startswith("fp_loc_"))
+            self.assertEqual(len(local_tok), 8)
+            self.assertTrue(local_tok.isalnum())
 
             # Bearer token accepted only on its bound host, NEVER as a local path token
             self.assertTrue(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="alpha.tunnel.example"))
@@ -171,11 +172,15 @@ class MultiIngressExposureServerTests(unittest.TestCase):
         self.fake_cf = _FakeCloudflareProvider()
         self.server = FolderPassHTTPServer(("127.0.0.1", 0), self.ctx)
         actual_port = int(self.server.server_address[1])
+        self.lan_ip = None
+        from folderpass.exposure import detect_lan_ipv4
+        self.lan_ip = detect_lan_ipv4()
         self.ctx.exposure = ExposureManager(
             local_url=f"http://127.0.0.1:{actual_port}",
             oauth_store=self.ctx.oauth,
             audit_logger=self.ctx.audit,
             provider_factory=_fake_factory(self.fake_cf),
+            lan_listener_factory=self.ctx._start_lan_listener,
         )
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._thread.start()
@@ -227,7 +232,7 @@ class MultiIngressExposureServerTests(unittest.TestCase):
         )
         self.assertEqual(st_off, 404)
 
-        # Enable BOTH Cloudflare and Local simultaneously
+        # Enable BOTH Cloudflare and Local/LAN simultaneously
         cf1 = self.ctx.exposure.enable("cloudflare", wait=True)
         loc1 = self.ctx.exposure.enable("local", wait=True)
         self.assertTrue(cf1.is_active)
@@ -235,8 +240,30 @@ class MultiIngressExposureServerTests(unittest.TestCase):
         self.assertEqual(cf1.auth_mode, "header")
         self.assertEqual(loc1.auth_mode, "path")
         self.assertIn(f"/local/{loc1.token}/mcp", loc1.mcp_url)
-        self.assertIn("/local/••••••••/mcp", loc1.display_url)
-        self.assertNotIn(loc1.token, loc1.display_url)
+        # Local/LAN URL is NOT masked in display_url so other LAN PCs can read it openly
+        self.assertEqual(loc1.display_url, loc1.mcp_url)
+        self.assertIn(loc1.token, loc1.display_url)
+        if self.lan_ip:
+            self.assertEqual(loc1.host, self.lan_ip)
+            self.assertIn(f"//{self.lan_ip}:", loc1.mcp_url)
+            # Verify live TCP connection directly over the LAN IPv4 interface!
+            lan_port = int(self.server.server_address[1])
+            lan_conn = http.client.HTTPConnection(self.lan_ip, lan_port, timeout=5)
+            try:
+                lan_conn.request(
+                    "POST",
+                    f"/local/{loc1.token}/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping", "params": {}}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+                    },
+                )
+                lan_resp = lan_conn.getresponse()
+                lan_resp.read()
+                self.assertEqual(lan_resp.status, 200)
+            finally:
+                lan_conn.close()
 
         # Host-aware OAuth protected-resource metadata still works for primary and Cloudflare
         st_ng, _, raw_ng = self._request(
@@ -423,6 +450,8 @@ class TuiExposureInteractionTests(unittest.TestCase):
             local_url=self.local_base,
             oauth_store=self.store,
             provider_factory=_fake_factory(self.fake_cf),
+            lan_listener_factory=lambda _ip, _port: (lambda: None, lambda: True),
+            lan_ip_detector=lambda: "192.168.50.10",
         )
         self.tui = FolderPassTUI(
             public_url="https://primary.tunnel.example",
@@ -448,26 +477,27 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.fail(f"Timed out waiting for {provider} active (current={self.manager.snapshot(provider)})")
 
     def test_banner_and_header_support_cloudflare_and_local_side_by_side(self) -> None:
-        # Initially both OFF: banner shows Cloudflare & Local Enable & Copy; Row 1 shows +Cloudflare and +Local
+        # Initially both OFF: banner shows Cloudflare & Local/LAN Enable & Copy; Row 1 shows +Cloudflare and +Local/LAN
         frame_off = _strip_ansi(self.tui._render_frame(120, 26))
         self.assertIn("Cloudflare", frame_off)
-        self.assertIn("Local", frame_off)
+        self.assertIn("Local/LAN", frame_off)
         self.assertIn("+Cloudflare", frame_off)
-        self.assertIn("+Local", frame_off)
+        self.assertIn("+Local/LAN", frame_off)
 
-        # Click banner Enable & Copy for Local
+        # Click banner Enable & Copy for Local/LAN
         loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable:local")
         self.tui._handle_click(0, loc_banner_hit[1], loc_banner_hit[0], is_press=True)
         self._wait_active("local")
 
         loc1 = self.manager.snapshot("local")
         self.assertEqual(self.copied[-1], loc1.mcp_url)
+        self.assertIn("192.168.50.10:8787", loc1.mcp_url)
 
-        # Local row renders masked URL (NEVER raw token) and omits Key chip
+        # Local/LAN row renders FULL visible URL (NOT masked) and omits Key chip
         frame_loc = _strip_ansi(self.tui._render_frame(120, 26))
-        expected_masked = f"{self.local_base}/local/••••••••/mcp"
-        self.assertIn(expected_masked, frame_loc)
-        self.assertNotIn(loc1.token, frame_loc)
+        self.assertIn(loc1.mcp_url, frame_loc)
+        self.assertIn(loc1.token, frame_loc)
+        self.assertNotIn("••••••••/mcp", frame_loc)
         row2_actions = {h[3] for h in self.tui._action_hitmap if h[0] == 2}
         self.assertEqual(row2_actions, {"expose_copy_url:local", "expose_rotate:local", "expose_revoke:local"})
 
@@ -479,14 +509,14 @@ class TuiExposureInteractionTests(unittest.TestCase):
         cf1 = self.manager.snapshot("cloudflare")
         self.assertEqual(self.copied[-1], cf1.mcp_url)
 
-        # Both bars active: Cloudflare on Row 2 (with Key chip), Local on Row 3, first event lands on Row 4!
+        # Both bars active: Cloudflare on Row 2 (with masked Key chip), Local/LAN on Row 3 (visible URL), event on Row 4
         ev = TuiEvent(1, "18:00:00", "Read  ", "\033[36m", "ok", body_lines=["line1"], expanded=False)
         self.tui.push_event(ev)
         frame_both = _strip_ansi(self.tui._render_frame(120, 26))
         self.assertIn(cf1.mcp_url, frame_both)
         self.assertIn("Key: ••••••••", frame_both)
         self.assertNotIn(cf1.token, frame_both)
-        self.assertNotIn(loc1.token, frame_both)
+        self.assertIn(loc1.token, frame_both)
         self.assertIn(4, self.tui._row_hitmap)
         self.assertIs(self.tui._row_hitmap[4][0], ev)
 

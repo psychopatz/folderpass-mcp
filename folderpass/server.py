@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import html
 import http.server
+import ipaddress
 import json
 import secrets
 import socketserver
 import sys
+import threading
 import time
 from http import HTTPStatus
 from typing import Any, BinaryIO, Mapping
@@ -29,7 +31,6 @@ from .tools import ToolRegistry
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
 SCOPES_SUPPORTED = ["mcp:tools", "ACCESS_VIEW_MANAGE_MCP_CONTENT"]
 
-_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _PROXY_HEADERS = (
     "X-Forwarded-For",
@@ -43,6 +44,32 @@ _PROXY_HEADERS = (
 _ALLOWED_EXTENSION_SCHEMES = frozenset(
     {"chrome-extension", "moz-extension", "edge-extension", "safari-web-extension"}
 )
+
+
+def _is_local_or_lan_ip(raw: str) -> bool:
+    """Return True if `raw` is a loopback, private RFC1918/ULA, or link-local IP address."""
+    candidate = str(raw or "").strip().strip("[]")
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    if not candidate:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if ip_obj.version == 6 and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local)
+
+
+def _is_allowed_local_host(host: str) -> bool:
+    """Allow localhost, .local mDNS names, or loopback/private LAN IP literals."""
+    norm = normalize_host(host)
+    if not norm:
+        return True
+    if norm == "localhost" or norm.endswith(".local"):
+        return True
+    return _is_local_or_lan_ip(norm)
 
 
 def parse_local_mcp_path(path: str) -> str | None:
@@ -67,7 +94,7 @@ def _redact_log_path(path: str) -> str:
 
 
 def _is_allowed_local_origin(origin: str) -> bool:
-    """Allow absent Origin, browser extension origins, or loopback origins; block web pages."""
+    """Allow absent Origin, browser extension origins, or loopback/LAN origins; block public web pages."""
     raw = str(origin or "").strip()
     if not raw:
         return True
@@ -77,7 +104,7 @@ def _is_allowed_local_origin(origin: str) -> bool:
         return bool(parsed.netloc)
     if scheme in ("http", "https"):
         host = (parsed.hostname or "").strip().lower()
-        return host in _LOOPBACK_HOSTS
+        return _is_allowed_local_host(host)
     return False
 
 
@@ -170,6 +197,7 @@ class FolderPassContext:
             local_url=f"http://{settings.host}:{settings.port}",
             oauth_store=self.oauth,
             audit_logger=self.audit,
+            lan_listener_factory=self._start_lan_listener,
         )
         self.mcp_bridge = McpBridge(parse_mcp_servers_from_file(settings.config_path))
         self.elevator = NativeElevator(
@@ -190,6 +218,35 @@ class FolderPassContext:
             max_batch_chars=settings.max_batch_chars,
         )
 
+    def _start_lan_listener(self, lan_ip: str, port: int) -> tuple[Any, Any]:
+        """Spin up an on-demand secondary HTTP listener bound to the private LAN IP."""
+        lan_srv = FolderPassHTTPServer((lan_ip, port), self, is_secondary=True)
+        thread = threading.Thread(
+            target=lan_srv.serve_forever,
+            name=f"folderpass-lan-{lan_ip}:{port}",
+            daemon=True,
+        )
+        thread.start()
+        closed = [False]
+
+        def _stop() -> None:
+            if closed[0]:
+                return
+            closed[0] = True
+            try:
+                lan_srv.shutdown()
+            except Exception:
+                pass
+            try:
+                lan_srv.server_close()
+            except Exception:
+                pass
+
+        def _is_alive() -> bool:
+            return not closed[0] and thread.is_alive()
+
+        return _stop, _is_alive
+
 
 class FolderPassHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Multi-threaded HTTP/1.1 server for FolderPass MCP."""
@@ -197,9 +254,19 @@ class FolderPassHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], ctx: FolderPassContext) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        ctx: FolderPassContext,
+        *,
+        is_secondary: bool = False,
+    ) -> None:
         self.ctx = ctx
         super().__init__(server_address, FolderPassRequestHandler)
+        if not is_secondary:
+            bound_host = str(self.server_address[0] or ctx.settings.host)
+            bound_port = int(self.server_address[1])
+            ctx.exposure.set_local_url(f"http://{bound_host}:{bound_port}")
 
 
 class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -351,19 +418,19 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         return _read_exact(self.rfile, length)
 
     def _check_local_guard(self) -> tuple[bool, str]:
-        """Enforce loopback peer, zero proxy headers, loopback Host, and non-web Origin."""
+        """Enforce loopback/LAN peer, zero proxy headers, local/LAN Host, and non-public Origin."""
         peer_ip = str((self.client_address[0] if self.client_address else "") or "").strip()
-        if peer_ip not in _LOOPBACK_PEERS:
-            return False, "Local endpoint requires a direct loopback connection"
+        if not _is_local_or_lan_ip(peer_ip):
+            return False, "Local/LAN endpoint requires a direct loopback or private LAN connection"
         for hdr in _PROXY_HEADERS:
             if self.headers.get(hdr):
-                return False, f"Proxied requests ({hdr}) are not allowed on local endpoint"
-        host_norm = normalize_host(self.headers.get("Host") or "")
-        if host_norm and host_norm not in _LOOPBACK_HOSTS:
-            return False, "Invalid Host header for local endpoint"
+                return False, f"Proxied requests ({hdr}) are not allowed on local/LAN endpoint"
+        host_hdr = self.headers.get("Host") or ""
+        if host_hdr and not _is_allowed_local_host(host_hdr):
+            return False, "Invalid Host header for local/LAN endpoint"
         origin = self.headers.get("Origin") or ""
         if not _is_allowed_local_origin(origin):
-            return False, "Cross-origin web access is denied on local endpoint"
+            return False, "Cross-origin web access is denied on local/LAN endpoint"
         return True, ""
 
     def _authorize_local_mcp(self, token: str, *, head_only: bool = False) -> bool:

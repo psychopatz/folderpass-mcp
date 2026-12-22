@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import ipaddress
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -70,6 +72,26 @@ def _terminate_process_group(proc: subprocess.Popen[Any], timeout_sec: float = 2
 def _extract_host(url: str) -> str:
     parsed = urlsplit(url.strip())
     return (parsed.hostname or "").strip().lower()
+
+
+def detect_lan_ipv4() -> str | None:
+    """Detect this machine's primary private/LAN IPv4 address without sending network traffic."""
+    for target in (("10.255.255.255", 1), ("192.0.2.1", 80), ("1.1.1.1", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(target)
+            candidate = sock.getsockname()[0]
+        except OSError:
+            continue
+        finally:
+            sock.close()
+        try:
+            ip_obj = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if ip_obj.version == 4 and not ip_obj.is_loopback and (ip_obj.is_private or ip_obj.is_link_local):
+            return str(ip_obj)
+    return None
 
 
 @dataclass(frozen=True)
@@ -249,14 +271,34 @@ class CloudflareQuickTunnelProvider(TunnelProvider):
 
 @register_exposure_provider
 class LocalLoopbackProvider(TunnelProvider):
-    """Zero-process loopback-only exposure for local browser extensions (e.g. MCP SuperAssistant)."""
+    """On-demand Local + LAN exposure for local & LAN browser extensions (e.g. MCP SuperAssistant).
+
+    When the primary server binds loopback (`127.0.0.1`), activating Local/LAN binds an
+    on-demand secondary HTTP listener on the machine's private LAN IPv4 (same port) and
+    closes it immediately upon revoke — zero open LAN ports while OFF.
+    """
 
     name = "local"
-    label = "Local"
+    label = "Local/LAN"
     auth_mode = "path"
 
+    def __init__(self) -> None:
+        self._lan_listener_factory: Callable[[str, int], tuple[Callable[[], None], Callable[[], bool]]] | None = None
+        self._lan_ip_detector: Callable[[], str | None] = detect_lan_ipv4
+
+    def configure_local(
+        self,
+        *,
+        lan_listener_factory: Callable[[str, int], tuple[Callable[[], None], Callable[[], bool]]] | None = None,
+        lan_ip_detector: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._lan_listener_factory = lan_listener_factory
+        if lan_ip_detector is not None:
+            self._lan_ip_detector = lan_ip_detector
+
     def check_available(self) -> tuple[bool, str]:
-        return True, "loopback"
+        lan_ip = self._lan_ip_detector()
+        return True, (f"lan:{lan_ip}" if lan_ip else "loopback")
 
     def start(
         self,
@@ -268,19 +310,49 @@ class LocalLoopbackProvider(TunnelProvider):
         if cancel_event.is_set():
             raise RuntimeError("Cancelled")
         base = str(local_url or "http://127.0.0.1:8787").rstrip("/")
-        host = _extract_host(base) or "127.0.0.1"
+        parsed = urlsplit(base)
+        scheme = parsed.scheme or "http"
+        base_host = (parsed.hostname or "127.0.0.1").strip().lower()
+        port = int(parsed.port or 8787)
+
+        lan_ip = self._lan_ip_detector()
         alive = [True]
+        lan_stop: Callable[[], None] | None = None
+        lan_alive: Callable[[], bool] | None = None
+        expose_host = base_host
+
+        if lan_ip:
+            if base_host in ("0.0.0.0", "::", lan_ip):
+                expose_host = lan_ip
+            elif self._lan_listener_factory is not None and port > 0:
+                try:
+                    lan_stop, lan_alive = self._lan_listener_factory(lan_ip, port)
+                    expose_host = lan_ip
+                except OSError:
+                    # Fallback cleanly to loopback if the LAN interface cannot bind this port.
+                    expose_host = base_host
+
+        public_url = f"{scheme}://{expose_host}:{port}"
 
         def _stop() -> None:
             alive[0] = False
+            if lan_stop is not None:
+                try:
+                    lan_stop()
+                except Exception:
+                    pass
 
         def _is_alive() -> bool:
-            return alive[0]
+            if not alive[0]:
+                return False
+            if lan_alive is not None:
+                return bool(lan_alive())
+            return True
 
         return TunnelHandle(
             provider=self.name,
-            public_url=base,
-            host=host,
+            public_url=public_url,
+            host=expose_host,
             stop=_stop,
             is_alive=_is_alive,
         )
@@ -330,6 +402,8 @@ class ExposureManager:
         managed_providers: Sequence[str] | None = None,
         startup_timeout_sec: float = 25.0,
         provider_factory: Callable[[str], TunnelProvider] | None = None,
+        lan_listener_factory: Callable[[str, int], tuple[Callable[[], None], Callable[[], bool]]] | None = None,
+        lan_ip_detector: Callable[[], str | None] | None = None,
     ) -> None:
         self._local_url = str(local_url).rstrip("/")
         self._oauth = oauth_store
@@ -337,6 +411,8 @@ class ExposureManager:
         self._default_provider = str(default_provider or "cloudflare").strip().lower()
         self._startup_timeout_sec = float(startup_timeout_sec)
         self._provider_factory = provider_factory or get_exposure_provider
+        self._lan_listener_factory = lan_listener_factory
+        self._lan_ip_detector = lan_ip_detector
 
         self._lock = threading.Lock()
         self._listeners: list[Callable[[ExposureSnapshot, str], None]] = []
@@ -384,6 +460,10 @@ class ExposureManager:
             if key not in self._provider_order:
                 self._provider_order.append(key)
         return slot
+
+    def set_local_url(self, local_url: str) -> None:
+        with self._lock:
+            self._local_url = str(local_url).rstrip("/")
 
     def providers(self) -> list[str]:
         with self._lock:
@@ -454,6 +534,11 @@ class ExposureManager:
         prov_name = str(provider or self._default_provider).strip().lower()
         try:
             prov_obj = self._provider_factory(prov_name)
+            if hasattr(prov_obj, "configure_local"):
+                prov_obj.configure_local(
+                    lan_listener_factory=self._lan_listener_factory,
+                    lan_ip_detector=self._lan_ip_detector,
+                )
         except Exception as exc:
             with self._lock:
                 slot = self._ensure_slot_locked(prov_name)
@@ -570,7 +655,8 @@ class ExposureManager:
                 )
                 if auth_mode == "path":
                     mcp_url = f"{handle.public_url}/local/{token}/mcp"
-                    display_url = f"{handle.public_url}/local/••••••••/mcp"
+                    # Local/LAN URL is shown openly (never masked) so it is easy to read from another LAN PC.
+                    display_url = mcp_url
                 else:
                     mcp_url = f"{handle.public_url}/mcp"
                     display_url = mcp_url
