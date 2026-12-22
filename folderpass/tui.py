@@ -364,8 +364,14 @@ class FolderPassTUI:
             with self._lock:
                 self._set_status(f"{snap.label} error: {err}", tone="warn", ttl_sec=6.0)
         elif reason == "revoked":
+            auth_mode = getattr(snap, "auth_mode", "header")
+            msg = (
+                f"{snap.label} paused (URL saved — click ↻ to revoke)"
+                if auth_mode == "path"
+                else f"{snap.label} exposure revoked"
+            )
             with self._lock:
-                self._set_status(f"{snap.label} exposure revoked", tone="info", ttl_sec=3.0)
+                self._set_status(msg, tone="info", ttl_sec=4.0)
         self._dirty.set()
 
     def _trigger_action(self, action: str) -> None:
@@ -423,7 +429,9 @@ class FolderPassTUI:
                 return
             snap = self._exposure_snapshot(prov)
             lbl = snap.label if snap is not None else (prov.capitalize() if prov else "Cloudflare")
-            self._set_status(f"Rotating {lbl} URL & Key…", tone="info", ttl_sec=12.0)
+            auth_mode = getattr(snap, "auth_mode", "header") if snap is not None else "header"
+            rot_msg = f"Revoking & regenerating {lbl} URL…" if auth_mode == "path" else f"Rotating {lbl} URL & Key…"
+            self._set_status(rot_msg, tone="info", ttl_sec=12.0)
             self._exposure.rotate(prov)
         elif base_action == "expose_revoke":
             self._confirm_undo = False

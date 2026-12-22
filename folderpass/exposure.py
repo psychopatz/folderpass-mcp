@@ -647,17 +647,20 @@ class ExposureManager:
             if slot.generation != gen or cancel_ev.is_set():
                 stale = True
             else:
-                token_mode = "local_path" if auth_mode == "path" else "bearer"
-                token = self._oauth.mint_ephemeral_token(
-                    allowed_host=handle.host,
-                    label=f"exposure:{prov_name}",
-                    mode=token_mode,
-                )
                 if auth_mode == "path":
+                    token = self._oauth.activate_saved_local_token(
+                        allowed_host=handle.host,
+                        label=f"exposure:{prov_name}",
+                    )
                     mcp_url = f"{handle.public_url}/local/{token}/mcp"
                     # Local/LAN URL is shown openly (never masked) so it is easy to read from another LAN PC.
                     display_url = mcp_url
                 else:
+                    token = self._oauth.mint_ephemeral_token(
+                        allowed_host=handle.host,
+                        label=f"exposure:{prov_name}",
+                        mode="bearer",
+                    )
                     mcp_url = f"{handle.public_url}/mcp"
                     display_url = mcp_url
 
@@ -695,13 +698,13 @@ class ExposureManager:
             self._notify(snap_active, "activated")
 
     def rotate(self, provider: str | None = None, *, wait: bool = False) -> ExposureSnapshot:
-        """Immediately revoke current URL/token for one provider and generate a fresh one."""
+        """Permanently revoke the current URL/token (including saved Local/LAN token) and generate a fresh one."""
         target_provider = str(provider or self._default_provider).strip().lower()
-        self.revoke(target_provider)
+        self.revoke(target_provider, forget_saved=True)
         return self.enable(target_provider, wait=wait)
 
-    def revoke(self, provider: str | None = None) -> ExposureSnapshot:
-        """Immediately revoke the ephemeral token and stop the tunnel for a single provider slot."""
+    def revoke(self, provider: str | None = None, *, forget_saved: bool = False) -> ExposureSnapshot:
+        """Stop an exposure slot and deactivate its active token (preserving saved Local/LAN token unless forget_saved)."""
         target_provider = str(provider or self._default_provider).strip().lower()
         with self._lock:
             slot = self._ensure_slot_locked(target_provider)
@@ -712,6 +715,8 @@ class ExposureManager:
             slot.generation += 1
             gen = slot.generation
             old_handle, _old_token = self._teardown_slot_locked(slot)
+            if forget_saved and prev_auth_mode == "path":
+                self._oauth.delete_saved_local_token(f"exposure:{target_provider}")
             snap = ExposureSnapshot(
                 provider=target_provider,
                 label=prev_label,
@@ -727,9 +732,10 @@ class ExposureManager:
             except Exception:
                 pass
 
-        if was_live:
+        if was_live or forget_saved:
             if self._audit is not None:
-                self._audit.log("exposure_revoked", ok=True, provider=target_provider, host=prev_host)
+                event_name = "exposure_rotated" if forget_saved else "exposure_revoked"
+                self._audit.log(event_name, ok=True, provider=target_provider, host=prev_host)
             self._notify(snap, "revoked")
         return snap
 

@@ -92,8 +92,10 @@ class OAuthStore:
         self._auth_codes: dict[str, dict[str, Any]] = {}
         self._access_tokens: dict[str, dict[str, Any]] = {}
         self._refresh_tokens: dict[str, dict[str, Any]] = {}
-        # RAM-only dynamic exposure Bearer tokens (never persisted to tokens.json).
+        # RAM-only dynamic exposure tokens (active gate for both bearer and local_path).
         self._ephemeral_tokens: dict[str, dict[str, Any]] = {}
+        # Persisted local/LAN path tokens (keyed by exposure label; inactive until activated).
+        self._saved_local_tokens: dict[str, dict[str, Any]] = {}
         self._pin_failures = 0
         self._locked_until = 0.0
 
@@ -135,6 +137,18 @@ class OAuthStore:
                 if isinstance(v, dict) and float(v.get("expires_at", 0)) > now
             }
 
+        saved_local = data.get("saved_local_tokens")
+        if isinstance(saved_local, dict):
+            self._saved_local_tokens = {
+                str(k): {
+                    "token": str(v.get("token") or ""),
+                    "allowed_host": normalize_host(str(v.get("allowed_host") or "")),
+                    "created_at": float(v.get("created_at", now)),
+                }
+                for k, v in saved_local.items()
+                if isinstance(v, dict) and isinstance(v.get("token"), str) and str(v.get("token")).strip()
+            }
+
     def _save_locked(self) -> None:
         if self._ephemeral or self._tokens_path is None:
             return
@@ -150,6 +164,7 @@ class OAuthStore:
             "clients": self._clients,
             "access_tokens": self._access_tokens,
             "refresh_tokens": self._refresh_tokens,
+            "saved_local_tokens": self._saved_local_tokens,
         }
         raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         tmp = self._tokens_path.parent / f".tokens.{secrets.token_hex(6)}.tmp"
@@ -339,6 +354,57 @@ class OAuthStore:
                 "scope": scope,
             }, ""
 
+    def _new_local_path_token(self) -> str:
+        """Generate a short, unambiguous alphanumeric token (~46 bits) for Local/LAN URLs."""
+        return "".join(secrets.choice(PIN_ALPHABET) for _ in range(8))
+
+    def activate_saved_local_token(self, *, allowed_host: str = "", label: str = "exposure:local") -> str:
+        """Reuse and activate the persisted Local/LAN token for `label`, or mint and save one on first use."""
+        key = str(label or "exposure:local")
+        norm_host = normalize_host(allowed_host)
+        with self._lock:
+            existing = self._saved_local_tokens.get(key)
+            changed = False
+            if existing and isinstance(existing.get("token"), str) and existing["token"].strip():
+                token = str(existing["token"]).strip()
+                if existing.get("allowed_host") != norm_host:
+                    existing["allowed_host"] = norm_host
+                    changed = True
+                created_at = float(existing.get("created_at", self._now()))
+            else:
+                token = self._new_local_path_token()
+                created_at = self._now()
+                self._saved_local_tokens[key] = {
+                    "token": token,
+                    "allowed_host": norm_host,
+                    "created_at": created_at,
+                }
+                changed = True
+
+            # Activate in memory so /local/<token>/mcp answers only while Local/LAN is turned ON.
+            self._ephemeral_tokens[token] = {
+                "allowed_host": norm_host,
+                "label": key,
+                "mode": "local_path",
+                "created_at": created_at,
+            }
+            if changed:
+                self._save_locked()
+            return token
+
+    def delete_saved_local_token(self, label: str = "exposure:local") -> bool:
+        """Permanently delete a persisted Local/LAN token (and deactivate it if active)."""
+        key = str(label or "exposure:local")
+        with self._lock:
+            rec = self._saved_local_tokens.pop(key, None)
+            if rec is None:
+                return False
+            old_tok = str(rec.get("token") or "")
+            if old_tok:
+                self._ephemeral_tokens.pop(old_tok, None)
+            self._save_locked()
+            return True
+
     def mint_ephemeral_token(
         self,
         *,
@@ -349,8 +415,7 @@ class OAuthStore:
         """Mint a RAM-only token isolated by mode ('bearer' or 'local_path')."""
         norm_mode = "local_path" if mode == "local_path" else "bearer"
         if norm_mode == "local_path":
-            # Short, unambiguous alphanumeric token (~46 bits, RAM-only, LAN-only) so it is readable on other LAN PCs.
-            token = "".join(secrets.choice(PIN_ALPHABET) for _ in range(8))
+            token = self._new_local_path_token()
         else:
             token = "fp_exp_" + secrets.token_urlsafe(32)
         with self._lock:

@@ -146,6 +146,80 @@ class ExposureRegistryAndAuthTests(unittest.TestCase):
             self.assertFalse(store.is_valid_local_token(local_tok))
             self.assertTrue(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="alpha.tunnel.example"))
 
+    def test_saved_local_token_persists_across_toggle_and_restart_and_rotates_on_revoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            pin = "PersistPin123456"
+
+            # 1) First enable mints and persists an 8-char Local/LAN token in tokens.json
+            store1 = OAuthStore(pin=pin, state_dir=state_dir, ephemeral=False)
+            tok1 = store1.activate_saved_local_token(allowed_host="192.168.1.50", label="exposure:local")
+            self.assertEqual(len(tok1), 8)
+            self.assertTrue(tok1.isalnum())
+            self.assertTrue(store1.is_valid_local_token(tok1))
+            tokens_file = state_dir / "tokens.json"
+            self.assertTrue(tokens_file.is_file())
+            self.assertIn(tok1, tokens_file.read_text(encoding="utf-8"))
+
+            # 2) Deactivating (turn off) makes it inactive right away, without erasing the saved token
+            self.assertTrue(store1.revoke_ephemeral_token(tok1))
+            self.assertFalse(store1.is_valid_local_token(tok1))
+            self.assertEqual(store1.activate_saved_local_token(allowed_host="192.168.1.51", label="exposure:local"), tok1)
+            self.assertTrue(store1.is_valid_local_token(tok1))
+
+            # 3) Simulate server restart with the same PIN: loaded from disk, INACTIVE until turned ON
+            store2 = OAuthStore(pin=pin, state_dir=state_dir, ephemeral=False)
+            self.assertFalse(store2.is_valid_local_token(tok1))
+            tok2 = store2.activate_saved_local_token(allowed_host="192.168.1.51", label="exposure:local")
+            self.assertEqual(tok2, tok1)
+            self.assertTrue(store2.is_valid_local_token(tok1))
+
+            # 4) Explicit delete (rotate / retry) permanently wipes the saved token on disk & RAM
+            self.assertTrue(store2.delete_saved_local_token("exposure:local"))
+            self.assertFalse(store2.is_valid_local_token(tok1))
+            self.assertNotIn(tok1, tokens_file.read_text(encoding="utf-8"))
+            tok3 = store2.activate_saved_local_token(allowed_host="192.168.1.51", label="exposure:local")
+            self.assertNotEqual(tok3, tok1)
+
+            # 5) Rotating the server PIN automatically invalidates the saved Local/LAN token
+            store3 = OAuthStore(pin="DifferentPin9999", state_dir=state_dir, ephemeral=False)
+            tok4 = store3.activate_saved_local_token(allowed_host="192.168.1.51", label="exposure:local")
+            self.assertNotEqual(tok4, tok3)
+
+    def test_exposure_manager_reuses_local_token_on_off_on_and_replaces_on_rotate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            store = OAuthStore(pin="MgrPin1234567890", state_dir=state_dir, ephemeral=False)
+            mgr = ExposureManager(
+                local_url="http://127.0.0.1:8787",
+                oauth_store=store,
+                provider_factory=_fake_factory(_FakeCloudflareProvider()),
+                lan_listener_factory=lambda _ip, _port: (lambda: None, lambda: True),
+                lan_ip_detector=lambda: "192.168.50.25",
+            )
+            try:
+                loc1 = mgr.enable("local", wait=True)
+                mgr.revoke("local")
+                self.assertFalse(store.is_valid_local_token(loc1.token))
+
+                # Turning Local/LAN back ON reuses the exact same saved token & URL
+                loc2 = mgr.enable("local", wait=True)
+                self.assertEqual(loc2.token, loc1.token)
+                self.assertEqual(loc2.mcp_url, loc1.mcp_url)
+
+                # Rotate permanently revokes old token and mints a new saved one
+                loc3 = mgr.rotate("local", wait=True)
+                self.assertNotEqual(loc3.token, loc1.token)
+                self.assertFalse(store.is_valid_local_token(loc1.token))
+                self.assertTrue(store.is_valid_local_token(loc3.token))
+
+                # Subsequent pause + enable keeps the new rotated token
+                mgr.revoke("local")
+                loc4 = mgr.enable("local", wait=True)
+                self.assertEqual(loc4.token, loc3.token)
+            finally:
+                mgr.close()
+
 
 class MultiIngressExposureServerTests(unittest.TestCase):
     def setUp(self) -> None:
