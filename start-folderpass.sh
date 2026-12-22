@@ -30,7 +30,11 @@ if [[ -n "$DOMAIN" ]]; then
 else
   echo "  MCP URL : (dynamic ngrok — see /tmp/folderpass-ngrok.log)"
 fi
-echo "  Auth PIN: ${PIN}"
+if [[ "${FOLDERPASS_SHOW_SECRETS:-0}" == "1" ]]; then
+  echo "  Auth PIN: ${PIN}"
+else
+  echo "  Auth PIN: ••••••••  (click PIN in TUI to copy)"
+fi
 echo "=========================================="
 echo ""
 

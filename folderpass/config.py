@@ -75,6 +75,7 @@ class ServerSettings:
     allow_sudo: bool = False
     sudo_approval_timeout: int = 60
     sudo_deny_cooldown: int = 20
+    max_batch_chars: int = 80_000
     redact_secrets: bool = True
     enable_snapshots: bool = True
     max_snapshots: int = 200

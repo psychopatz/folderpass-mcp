@@ -16,6 +16,7 @@ import threading
 from typing import Any
 from urllib.parse import quote
 
+from .batch import classify_batch
 from .config import WorkspaceConfigLoader
 from .redactor import SecretRedactor
 from .tui import FolderPassTUI, TuiEvent
@@ -47,6 +48,19 @@ _BG_SUDO_WAIT_TAG = "\033[48;2;155;98;18m\033[38;5;231m\033[1m"
 _BG_SUDO_ROW = "\033[48;2;46;18;24m"
 _BG_SUDO_WAIT_ROW = "\033[48;2;46;34;16m"
 _BG_SUDO_SCRIPT = "\033[48;2;36;18;24m"
+
+# Batch pill palettes (distinct per intent: B·Read, B·Write, B·Edit, B·Scan, B·Exec, B·MCP, Batch)
+_BATCH_STYLES: dict[str, tuple[str, str, str]] = {
+    # kind -> (pill_color, subtle_row_bg, border_color)
+    "batch_read": ("\033[48;2;32;82;148m\033[38;5;231m\033[1m", "\033[48;2;20;30;46m", _BLUE),
+    "batch_write": ("\033[48;2;28;112;68m\033[38;5;231m\033[1m", "\033[48;2;18;38;28m", _GREEN),
+    "batch_edit": ("\033[48;2;148;104;22m\033[38;5;231m\033[1m", "\033[48;2;42;34;18m", _YELLOW),
+    "batch_scan": ("\033[48;2;22;108;124m\033[38;5;231m\033[1m", "\033[48;2;18;36;42m", _CYAN),
+    "batch_exec": ("\033[48;2;124;46;138m\033[38;5;231m\033[1m", "\033[48;2;36;22;44m", _MAGENTA),
+    "batch_mcp": ("\033[48;2;24;102;118m\033[38;5;231m\033[1m", "\033[48;2;18;34;40m", _CYAN),
+    "batch_mixed": ("\033[48;2;68;64;156m\033[38;5;231m\033[1m", "\033[48;2;26;26;48m", _CYAN),
+}
+
 _FG_DEL = "\033[38;5;217m"
 _FG_ADD = "\033[38;5;157m"
 
@@ -146,6 +160,76 @@ def _parse_exec_output(result_text: str) -> tuple[int | None, list[str]]:
             continue
         body.append(raw)
     return exit_code, body
+
+
+_BATCH_MANIFEST_ROW_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(OK|ERR|SKIP)\s+(\S+)\s+(.*)$")
+_BATCH_SECTION_HDR_RE = re.compile(r"^===\s+\[(\d+)/(\d+)\]\s+(OK|ERR|SKIP)\s+(\S+)\s+::\s+(.*?)\s+===$")
+_BATCH_MS_RE = re.compile(r"\((\d+)ms(?:,|\))")
+
+
+def _parse_batch_manifest(result_text: str) -> tuple[str, str, list[tuple[str, str, str, str, str]]]:
+    """Extract `(header_line, snapshot_line, rows)` from `batch_ops` output.
+
+    Each row is `(index_str, total_str, status, tool_name, rest_summary)`.
+    """
+    lines = (result_text or "").splitlines()
+    header = lines[0].strip() if lines and lines[0].startswith("BATCH ") else ""
+    snap_line = ""
+    rows: list[tuple[str, str, str, str, str]] = []
+    for raw in lines[1:]:
+        s = raw.strip()
+        if not s:
+            if rows:
+                break
+            continue
+        if s.startswith("==="):
+            break
+        if s.startswith("Snapshots:"):
+            snap_line = s
+            continue
+        m = _BATCH_MANIFEST_ROW_RE.match(s)
+        if m:
+            rows.append((m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)))
+    return header, snap_line, rows
+
+
+def _parse_batch_sections(result_text: str) -> dict[int, tuple[str, str, str]]:
+    """Extract per-op `(status, tool_name, body_text)` keyed by 1-based op index."""
+    sections: dict[int, tuple[str, str, str]] = {}
+    cur_idx: int | None = None
+    cur_status = ""
+    cur_tool = ""
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if cur_idx is not None:
+            sections[cur_idx] = (cur_status, cur_tool, "\n".join(buf).rstrip("\n"))
+
+    for raw in (result_text or "").splitlines():
+        m = _BATCH_SECTION_HDR_RE.match(raw)
+        if m:
+            _flush()
+            cur_idx = int(m.group(1))
+            cur_status = m.group(3)
+            cur_tool = m.group(4)
+            buf = []
+        elif cur_idx is not None:
+            buf.append(raw)
+    _flush()
+    return sections
+
+
+def _collect_replace_hunks(a: dict[str, Any]) -> list[tuple[str, str]]:
+    """Normalize single (`old_text`, `new_text`) or multi-hunk `edits` into pairs."""
+    raw_edits = a.get("edits")
+    if isinstance(raw_edits, list) and raw_edits:
+        out: list[tuple[str, str]] = []
+        for item in raw_edits:
+            if isinstance(item, dict):
+                out.append((str(item.get("old_text") or ""), str(item.get("new_text") or "")))
+        if out:
+            return out
+    return [(str(a.get("old_text") or ""), str(a.get("new_text") or ""))]
 
 
 class TerminalActivityLogger:
@@ -310,6 +394,55 @@ class TerminalActivityLogger:
         dur = self._c(_GRAY, f"{int(round(duration_ms))}ms")
         path_lbl = self._format_path(a, max_len=max(24, width - 38))
 
+        if tool_name == "batch_ops":
+            ops = a.get("operations") if isinstance(a.get("operations"), list) else []
+            cls = classify_batch([op for op in ops if isinstance(op, dict)])
+            pill_col, _row_bg, _border_col = _BATCH_STYLES.get(cls.kind, _BATCH_STYLES["batch_mixed"])
+            tag_lbl = self._c(pill_col, f" {cls.tag.strip()} ")
+            hdr_line, snap_line, rows = _parse_batch_manifest(result_text)
+            ok_n = sum(1 for r in rows if r[2] == "OK")
+            err_n = sum(1 for r in rows if r[2] == "ERR")
+            skip_n = sum(1 for r in rows if r[2] == "SKIP")
+            total_n = len(rows) or len(ops)
+            if is_error and not rows:
+                badge = self._c(_RED + _BOLD, "✗ REJECTED")
+            elif err_n == 0 and skip_n == 0:
+                badge = self._c(_GREEN + _BOLD, f"✓ {ok_n}/{total_n}")
+            elif ok_n == 0:
+                badge = self._c(_RED + _BOLD, f"✗ 0/{total_n}")
+            else:
+                badge = self._c(_YELLOW + _BOLD, f"⚠ {ok_n}/{total_n} ({err_n} err)")
+            ws = str(a.get("workspace") or "").strip()
+            ws_lbl = self._c(_GRAY, f"({ws}) ") if ws else ""
+            hdr = f"{ts} {eid} {tag_lbl} {ws_lbl}{self._c(_BOLD, cls.summary)}  {badge}  {dur}"
+            body: list[str] = []
+            if hdr_line:
+                body.append(self._c(_GRAY, _truncate(self._redact(hdr_line), inner_w)))
+            if snap_line:
+                body.append(self._c(_CYAN, _truncate(self._redact(snap_line), inner_w)))
+            if rows:
+                limit = len(rows) if full else min(10, len(rows))
+                for idx_s, tot_s, st, tname, rest in rows[:limit]:
+                    if st == "OK":
+                        sym = self._c(_GREEN, "✓")
+                    elif st == "ERR":
+                        sym = self._c(_RED, "✗")
+                    else:
+                        sym = self._c(_YELLOW, "⊘")
+                    row_txt = f"[{idx_s}/{tot_s}] {sym} {tname} {self._redact(rest)}"
+                    body.append(row_txt if full else _truncate(row_txt, inner_w))
+                if not full and len(rows) > limit:
+                    body.append(self._c(_GRAY, f"… (+{len(rows) - limit} more ops — type 'e {event_id}' to expand)"))
+            elif is_error:
+                for ln in (result_text or "error").splitlines()[:3]:
+                    body.append(self._c(_RED, _truncate(self._redact(ln), inner_w)))
+            return self._card(hdr, body, width)
+
+        if tool_name == "read_batch_overflow":
+            oid = str(a.get("overflow_id") or "")
+            sl = a.get("start_line", 1)
+            return f"{ts} {eid} {self._c(_CYAN, '● More  ')} overflow={self._c(_BOLD, oid)} (L{sl}+)  {dur}\n"
+
         if tool_name == "run_sudo_command":
             ws = str(a.get("workspace") or "").strip()
             raw_cmd = str(a.get("command") or "").strip()
@@ -354,6 +487,11 @@ class TerminalActivityLogger:
 
         if tool_name == "list_workspaces":
             return f"{ts} {eid} {self._c(_CYAN, '● List  ')} {self._c(_BOLD, 'workspaces')}  {dur}\n"
+
+        if tool_name == "read_media":
+            lines = [ln.strip() for ln in (result_text or "").splitlines() if ln.strip()]
+            detail = lines[1] if len(lines) > 1 else (lines[0] if lines else "")
+            return f"{ts} {eid} {self._c(_MAGENTA + _BOLD, '● Media ')} {path_lbl}  {self._c(_GRAY, _truncate(self._redact(detail), 52))}  {dur}\n"
 
         if tool_name == "list_files":
             return f"{ts} {eid} {self._c(_CYAN, '● List  ')} {path_lbl or '/'}  {dur}\n"
@@ -406,15 +544,19 @@ class TerminalActivityLogger:
             return self._card(hdr, body, width)
 
         if tool_name == "replace_in_file":
-            old_lines = str(a.get("old_text") or "").splitlines()
-            new_lines = str(a.get("new_text") or "").splitlines()
-            diff = list(difflib.unified_diff(old_lines, new_lines, lineterm="", n=1))
-            added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
-            removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
-            stat = f"{self._c(_GREEN, f'+{added}')} {self._c(_RED, f'-{removed}')}"
+            hunks = _collect_replace_hunks(a)
+            rendered_diff: list[str] = []
+            added = 0
+            removed = 0
+            for old_t, new_t in hunks:
+                diff = list(difflib.unified_diff(old_t.splitlines(), new_t.splitlines(), lineterm="", n=1))
+                added += sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
+                removed += sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+                rendered_diff.extend(d for d in diff if not d.startswith(("---", "+++", "@@")))
+            hunk_lbl = self._c(_GRAY, f" ({len(hunks)} hunks)") if len(hunks) > 1 else ""
+            stat = f"{self._c(_GREEN, f'+{added}')} {self._c(_RED, f'-{removed}')}{hunk_lbl}"
             hdr = f"{ts} {eid} {self._c(_YELLOW + _BOLD, '✎ Edit  ')} {path_lbl}  {stat}  {dur}"
 
-            rendered_diff = [d for d in diff if not d.startswith(("---", "+++", "@@"))]
             limit = len(rendered_diff) if full else _MAX_EDIT_LINES
             body = []
             for ln in rendered_diff[:limit]:
@@ -541,6 +683,105 @@ class TerminalActivityLogger:
         abs_path = self._resolve_abs_path(ws, rel) if rel else ""
         file_lbl = self._format_path(a, max_len=56) if (ws or rel) else ""
 
+        if tool_name == "batch_ops":
+            ops = a.get("operations") if isinstance(a.get("operations"), list) else []
+            cls = classify_batch([op for op in ops if isinstance(op, dict)])
+            pill_col, row_bg, border_col = _BATCH_STYLES.get(cls.kind, _BATCH_STYLES["batch_mixed"])
+            hdr_line, snap_line, rows = _parse_batch_manifest(result_text)
+            ok_n = sum(1 for r in rows if r[2] == "OK")
+            err_n = sum(1 for r in rows if r[2] == "ERR")
+            skip_n = sum(1 for r in rows if r[2] == "SKIP")
+            total_n = len(rows) or len(ops)
+            if is_error and not rows:
+                badge = "✗ REJECTED"
+                border_col = _RED
+            elif err_n == 0 and skip_n == 0:
+                badge = f"✓ {ok_n}/{total_n}"
+            elif ok_n == 0:
+                badge = f"✗ 0/{total_n}"
+                border_col = _RED
+            else:
+                badge = f"⚠ {ok_n}/{total_n} ({err_n} err)"
+                border_col = _YELLOW
+
+            budget_part = ""
+            if "chars" in hdr_line:
+                for seg in hdr_line.split("|"):
+                    if "chars" in seg:
+                        budget_part = f"  {seg.strip()}"
+                        break
+
+            body: list[str] = []
+            children: list[TuiEvent] = []
+            if snap_line:
+                body.append(self._c(_CYAN, f"  ↺ {self._redact(snap_line)}"))
+            if rows:
+                sections = _parse_batch_sections(result_text)
+                for idx_s, tot_s, st, tname, rest in rows:
+                    op_idx = int(idx_s)
+                    raw_op = ops[op_idx - 1] if 1 <= op_idx <= len(ops) and isinstance(ops[op_idx - 1], dict) else {}
+                    raw_op_args = raw_op.get("args") if isinstance(raw_op.get("args"), dict) else {}
+                    merged_args = dict(raw_op_args)
+                    if ws and not merged_args.get("workspace") and tname not in ("list_workspaces", "list_snapshots"):
+                        merged_args["workspace"] = ws
+                    sec = sections.get(op_idx)
+                    op_text = sec[2] if sec is not None else rest
+                    ms_match = _BATCH_MS_RE.search(rest)
+                    op_ms = float(ms_match.group(1)) if ms_match else 0.0
+                    if st == "SKIP":
+                        child_ev = TuiEvent(
+                            0,
+                            ts,
+                            "Skip  ",
+                            _YELLOW,
+                            f"{tname} {self._redact(rest)}",
+                            "",
+                            "",
+                            "",
+                            [self._c(_YELLOW, self._redact(op_text))] if op_text else [],
+                            expanded=False,
+                        )
+                    else:
+                        child_ev = self._build_tui_event(
+                            0,
+                            tname,
+                            merged_args,
+                            op_text,
+                            st == "ERR",
+                            op_ms,
+                        )
+                        if st == "ERR":
+                            child_ev.expanded = True
+                    child_ev.index_label = f"[{idx_s}/{tot_s}]"
+                    children.append(child_ev)
+            elif is_error:
+                for eln in (result_text or "error").splitlines()[:30]:
+                    body.append(self._c(_RED, "  " + self._redact(eln)))
+
+            ws_prefix = f"({ws}) " if ws else ""
+            return TuiEvent(
+                eid,
+                ts,
+                f" {cls.tag.strip():<7}",
+                pill_col,
+                f"{ws_prefix}{cls.summary}",
+                "",
+                "",
+                f"{badge}{budget_part}  {dur}",
+                body,
+                expanded=(err_n > 0 or is_error),
+                row_bg=row_bg,
+                border_color=border_col,
+                children=children,
+            )
+
+        if tool_name == "read_batch_overflow":
+            oid = str(a.get("overflow_id") or "")
+            sl = a.get("start_line", 1)
+            raw_lines = (result_text or "").splitlines()
+            body = [_highlight_code(self._redact(ln), color=self._color) for ln in raw_lines[:200]]
+            return TuiEvent(eid, ts, "More  ", _CYAN, f"overflow={oid} (L{sl}+)", "", "", f"{len(raw_lines)}L  {dur}", body)
+
         if tool_name == "run_sudo_command":
             raw_cmd = str(a.get("command") or "").strip()
             reason = _collapse_ws(str(a.get("reason") or ""))
@@ -597,6 +838,11 @@ class TerminalActivityLogger:
             return TuiEvent(eid, ts, "List  ", _CYAN, "workspaces", "", "", dur)
         if tool_name == "list_files":
             return TuiEvent(eid, ts, "List  ", _CYAN, "", file_lbl or "/", abs_path, dur)
+        if tool_name == "read_media":
+            raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
+            meta_line = raw_lines[1] if len(raw_lines) > 1 else (raw_lines[0] if raw_lines else "")
+            body = [self._c(_CYAN, self._redact(ln)) if i == 0 else self._redact(ln) for i, ln in enumerate(raw_lines[:30])]
+            return TuiEvent(eid, ts, "Media ", _MAGENTA + _BOLD, "", file_lbl, abs_path, f"{_truncate(meta_line, 44)}  {dur}", body)
         if tool_name == "read_file":
             start, end = a.get("start_line"), a.get("end_line")
             span = f"(L{start or 1}-{end or 'end'})" if (start is not None or end is not None) else ""
@@ -626,33 +872,39 @@ class TerminalActivityLogger:
                 body.append(self._c(_GRAY, f"  … (+{len(lines) - 200} more lines)"))
             return TuiEvent(eid, ts, "Write ", _GREEN + _BOLD, "", file_lbl, abs_path, f"+{len(lines)} lines  {dur}", body)
         if tool_name == "replace_in_file":
-            old_lines = str(a.get("old_text") or "").splitlines()
-            new_lines = str(a.get("new_text") or "").splitlines()
-            diff = list(difflib.unified_diff(old_lines, new_lines, lineterm="", n=2))
-            added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
-            removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+            hunks = _collect_replace_hunks(a)
+            added = 0
+            removed = 0
             body = []
-            old_no, new_no = 1, 1
-            for ln in diff:
-                if ln.startswith(("---", "+++", "@@")):
-                    continue
-                if ln.startswith("-"):
-                    body.append(
-                        f"{self._c(_BG_DEL + _FG_DEL, f'{old_no:>4} - ')}{_highlight_code(self._redact(ln[1:]), color=self._color, bg=_BG_DEL, default_fg=_FG_DEL)}"
-                    )
-                    old_no += 1
-                elif ln.startswith("+"):
-                    body.append(
-                        f"{self._c(_BG_ADD + _FG_ADD, f'{new_no:>4} + ')}{_highlight_code(self._redact(ln[1:]), color=self._color, bg=_BG_ADD, default_fg=_FG_ADD)}"
-                    )
-                    new_no += 1
-                else:
-                    body.append(
-                        f"{self._c(_GRAY, f'{new_no:>4}   ')}{_highlight_code(self._redact(ln[1:]), color=self._color)}"
-                    )
-                    old_no += 1
-                    new_no += 1
-            return TuiEvent(eid, ts, "Edit  ", _YELLOW + _BOLD, "", file_lbl, abs_path, f"+{added} -{removed}  {dur}", body)
+            for h_idx, (old_t, new_t) in enumerate(hunks, start=1):
+                if len(hunks) > 1:
+                    body.append(self._c(_GRAY, f"  ── hunk {h_idx}/{len(hunks)} ──"))
+                diff = list(difflib.unified_diff(old_t.splitlines(), new_t.splitlines(), lineterm="", n=2))
+                added += sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
+                removed += sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+                old_no, new_no = 1, 1
+                for ln in diff:
+                    if ln.startswith(("---", "+++", "@@")):
+                        continue
+                    if ln.startswith("-"):
+                        body.append(
+                            f"{self._c(_BG_DEL + _FG_DEL, f'{old_no:>4} - ')}{_highlight_code(self._redact(ln[1:]), color=self._color, bg=_BG_DEL, default_fg=_FG_DEL)}"
+                        )
+                        old_no += 1
+                    elif ln.startswith("+"):
+                        body.append(
+                            f"{self._c(_BG_ADD + _FG_ADD, f'{new_no:>4} + ')}{_highlight_code(self._redact(ln[1:]), color=self._color, bg=_BG_ADD, default_fg=_FG_ADD)}"
+                        )
+                        new_no += 1
+                    else:
+                        body.append(
+                            f"{self._c(_GRAY, f'{new_no:>4}   ')}{_highlight_code(self._redact(ln[1:]), color=self._color)}"
+                        )
+                        old_no += 1
+                        new_no += 1
+            hunk_meta = f" ({len(hunks)} hunks)" if len(hunks) > 1 else ""
+            drift_meta = "  ⚡hint" if "[FolderPass hint:" in (result_text or "") else ""
+            return TuiEvent(eid, ts, "Edit  ", _YELLOW + _BOLD, "", file_lbl, abs_path, f"+{added} -{removed}{hunk_meta}{drift_meta}  {dur}", body)
         if tool_name == "run_command":
             raw_cmd = str(a.get("command") or "").strip()
             cmd_preview = _truncate(self._redact(_collapse_ws(raw_cmd)), 60)

@@ -130,6 +130,7 @@ class FolderPassContext:
             on_sudo_pending=self.console.log_sudo_pending,
             trust_tools=settings.trust_tools,
             mcp_bridge=self.mcp_bridge,
+            max_batch_chars=settings.max_batch_chars,
         )
 
 
@@ -406,6 +407,14 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             return self._read_body()
         except BodyReadError as exc:
+            self.ctx.audit.log(
+                "http_body_error",
+                ok=False,
+                path=urlparse(self.path).path,
+                status=int(exc.status),
+                content_length=self.headers.get("Content-Length") or "",
+                error=exc.message,
+            )
             self._send_json(exc.status, {"error": "bad_request", "message": exc.message})
             return None
 
@@ -670,7 +679,14 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             req = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.ctx.audit.log(
+                "mcp_parse_error",
+                ok=False,
+                bytes=len(raw),
+                status=int(HTTPStatus.BAD_REQUEST),
+                error=str(exc)[:160],
+            )
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
@@ -716,6 +732,13 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                 "protocolVersion": client_proto,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
+                "instructions": (
+                    "To conserve per-turn tool limits, use `batch_ops` whenever performing 2 or more "
+                    "file reads, directory listings, searches, shell commands, or small targeted edits (<2 KB each). "
+                    "Use `replace_in_file(edits=[...])` for multiple hunks in one file, and keep `write_file` "
+                    "and large multi-KB `replace_in_file` payloads standalone to avoid nested-JSON serialization "
+                    "failures on MCP clients. Never nest `batch_ops` or call `run_sudo_command` inside `batch_ops`."
+                ),
             }
         elif method == "ping":
             result = {}
@@ -736,12 +759,12 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
             t0 = time.monotonic()
-            text, is_error = self.ctx.tools.execute(tool_name, tool_args)
+            content_blocks, log_text, is_error = self.ctx.tools.execute_content(tool_name, tool_args)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             self._logged_tool_call = True
-            self.ctx.console.log_tool_call(tool_name, tool_args, text, is_error, elapsed_ms)
+            self.ctx.console.log_tool_call(tool_name, tool_args, log_text, is_error, elapsed_ms)
             result = {
-                "content": [{"type": "text", "text": text}],
+                "content": content_blocks,
                 "isError": is_error,
             }
         else:

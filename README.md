@@ -140,8 +140,9 @@ Pick one tunnel in a second terminal:
 
 | Category | Tools | Requires `rw` | Enabled by Default |
 |---|---|---|---|
+| **Batching & Paging** | `batch_ops`, `read_batch_overflow` | Per sub-op | Yes (preferred for 2+ ops; fair budget + line-aligned resume) |
 | **Inspect & Search** | `list_workspaces`, `list_files`, `read_file`, `search_text`, `list_snapshots` | No (`ro` & `rw`) | Yes |
-| **Edit** | `create_directory`, `write_file`, `replace_in_file`, `move_or_rename`, `write_binary_file` | Yes | Yes |
+| **Edit** | `create_directory`, `write_file`, `replace_in_file` (supports multi-hunk `edits`), `move_or_rename`, `write_binary_file` | Yes | Yes |
 | **High-Risk (`--allow-unsafe`)** | `delete_path`, `download_url_to_file`, `run_command` | Yes | **No** (hidden & rejected unless `--allow-unsafe`) |
 | **Elevated (`--allow-sudo`)** | `run_sudo_command` | Yes | **No** (requires `--allow-sudo` + native desktop approval & OS auth popup per call) |
 
@@ -165,10 +166,11 @@ folderpass serve  [--config workspaces.json] [--host 127.0.0.1] [--port 8787]
                   [--pin PIN] [--public-url URL] [--state-dir DIR]
                   [--ephemeral-tokens] [--allow-unsafe] [--allow-sudo]
                   [--sudo-approval-timeout 60] [--sudo-deny-cooldown 20]
+                  [--max-batch-chars 80000]
                   [--trust-tools] [--tui] [--verbose-http] [--no-redact]
                   [--no-snapshots] [--show-paths-on-auth]
 folderpass doctor [--config workspaces.json] [--host 127.0.0.1] [--port 8787] [--public-url URL]
-folderpass undo   [--list | --latest | <snapshot_id>] [--config workspaces.json] [--state-dir DIR]
+folderpass undo   [--list | --latest | --batch <batch_id> | <snapshot_id>] [--config workspaces.json] [--state-dir DIR]
 folderpass audit  [--tail 20] [--state-dir DIR]
 ```
 

@@ -2,13 +2,19 @@
 
 Purely visual display layer — never touches MCP payloads or LLM tool results.
 Supports:
-  - Click ▸ / ▾ (or card header) to collapse/expand full diffs & command output
+  - Clean empty-state startup banner (reappears automatically after [c] Clear)
+  - Visible click-to-copy MCP URL and masked click-to-copy Auth PIN in the top bar
+  - Click ▸ / ▾ (or card header) to collapse/expand diffs, outputs, & nested batch ops
+  - Click [copy] on any expanded card to copy its plain text to the clipboard
   - Click any file path to open it with the system default opener (xdg-open)
-  - Mouse wheel / arrow keys to scroll, 'a' toggle all, 'c' clear, 'q' quit
+  - Press [m] to toggle native mouse text-selection mode
+  - Mouse wheel / arrow keys to scroll, [f] filter, [a] expand/collapse all,
+    [u] undo, [c] clear, [y] copy URL, [p] copy PIN, Ctrl+C quit
 """
 
 from __future__ import annotations
 
+import base64
 from collections import deque
 from dataclasses import dataclass, field
 import os
@@ -20,8 +26,9 @@ import subprocess
 import sys
 import termios
 import threading
+import time
 import tty
-from typing import Any
+from typing import Any, Callable
 
 _ALT_ON = "\033[?1049h"
 _ALT_OFF = "\033[?1049l"
@@ -34,16 +41,31 @@ _CLEAR_HOME = "\033[2J\033[H"
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
 _UNDERLINE = "\033[4m"
-_GRAY = "\033[38;5;244m"
+_WHITE = "\033[38;5;255m"
+_GRAY = "\033[38;5;245m"
 _BORDER = "\033[38;5;240m"
 _CYAN = "\033[38;5;81m"
-_BG_BAR = "\033[48;5;236m\033[38;5;252m"
+_GREEN = "\033[38;5;114m"
+_YELLOW = "\033[38;5;221m"
+_RED = "\033[38;5;203m"
+
+_BG_HEADER = "\033[48;2;24;28;38m\033[38;5;252m"
+_BG_FOOTER = "\033[48;2;22;26;34m\033[38;5;250m"
+_BG_SELECT_BAR = "\033[48;2;118;76;14m\033[38;5;231m\033[1m"
 _BG_STICKY = "\033[48;2;36;40;56m"
 _BG_PILL = "\033[48;2;45;95;165m\033[38;5;231m\033[1m"
+_BG_CHIP = "\033[48;2;40;48;66m\033[38;5;253m"
+_BG_CHIP_URL = "\033[48;2;30;70;112m\033[38;5;231m"
+_BG_CHIP_COPY = "\033[48;2;36;46;62m\033[38;5;81m"
+_BG_BANNER = "\033[48;2;20;24;33m"
 
 _SGR_MOUSE_RE = re.compile(r"\033\[<(\d+);(\d+);(\d+)([mM])")
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m|\033\]8;;[^\033]*\033\\")
 _ANSI_TOK_RE = re.compile(r"(\033\[[0-9;]*m|\033\]8;;[^\033]*\033\\|[^\033]+|\033)")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def _visible_len(text: str) -> int:
@@ -81,6 +103,68 @@ def _clip_ansi(text: str, max_cols: int) -> str:
     return "".join(out)
 
 
+def mask_pin(pin: str) -> str:
+    """Return a fixed-width masked PIN placeholder (never exposes PIN length or chars)."""
+    return "••••••••" if str(pin or "").strip() else "(none)"
+
+
+def _copy_to_clipboard(text: str) -> tuple[bool, str]:
+    """Copy `text` to OS clipboard (non-blocking) with OSC 52 fallback."""
+    if not text:
+        return False, "empty"
+    raw = text.encode("utf-8")
+
+    candidates: list[tuple[str, list[str]]] = []
+    if sys.platform == "darwin":
+        if shutil.which("pbcopy"):
+            candidates.append(("pbcopy", ["pbcopy"]))
+    elif sys.platform.startswith("win"):
+        if shutil.which("clip"):
+            candidates.append(("clip", ["clip"]))
+    else:
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            candidates.append(("wl-copy", ["wl-copy"]))
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                candidates.append(("xclip", ["xclip", "-selection", "clipboard"]))
+            if shutil.which("xsel"):
+                candidates.append(("xsel", ["xsel", "--clipboard", "--input"]))
+        if shutil.which("wl-copy") and not any(n == "wl-copy" for n, _ in candidates):
+            candidates.append(("wl-copy", ["wl-copy"]))
+
+    copied_via = ""
+    for label, cmd in candidates:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            assert proc.stdin is not None
+            proc.stdin.write(raw)
+            proc.stdin.close()
+            rc = proc.wait(timeout=1.5)
+            if rc == 0:
+                copied_via = label
+                break
+        except Exception:
+            continue
+
+    try:
+        if sys.stdout.isatty():
+            b64 = base64.b64encode(raw).decode("ascii")
+            sys.stdout.write(f"\033]52;c;{b64}\007")
+            sys.stdout.flush()
+            if not copied_via:
+                copied_via = "terminal"
+    except Exception:
+        pass
+
+    return bool(copied_via), copied_via or "unavailable"
+
+
 def _open_file(path: str) -> None:
     if not path:
         return
@@ -109,6 +193,33 @@ class TuiEvent:
     expanded: bool = False
     row_bg: str = ""
     border_color: str = ""
+    children: list["TuiEvent"] = field(default_factory=list)
+    index_label: str = ""
+
+    @property
+    def expandable(self) -> bool:
+        return bool(self.body_lines) or bool(self.children)
+
+    def plain_text(self) -> str:
+        """Render clean ANSI-free text for one-click clipboard copy."""
+        hdr_parts = [
+            p
+            for p in (
+                self.index_label,
+                self.tag.strip(),
+                self.file_label,
+                _strip_ansi(self.summary),
+                _strip_ansi(self.meta),
+            )
+            if p
+        ]
+        lines = [" ".join(hdr_parts)]
+        for ln in self.body_lines:
+            lines.append("  " + _strip_ansi(ln))
+        for child in self.children:
+            for cln in child.plain_text().splitlines():
+                lines.append("  " + cln)
+        return "\n".join(lines)
 
 
 class FolderPassTUI:
@@ -121,23 +232,55 @@ class FolderPassTUI:
         pin_hint: str,
         workspaces: list[str],
         undo_callback: Any | None = None,
+        version: str = "",
+        safe_mode: bool = True,
+        allow_sudo: bool = False,
+        redact_secrets: bool = True,
+        enable_snapshots: bool = True,
+        clipboard_callback: Callable[[str], tuple[bool, str]] | None = None,
     ) -> None:
-        self._public_url = public_url
-        self._pin_hint = pin_hint
-        self._workspaces = workspaces
+        self._public_url = str(public_url or "").rstrip("/")
+        self._mcp_url = f"{self._public_url}/mcp" if self._public_url else "/mcp"
+        self._pin_hint = str(pin_hint or "")
+        self._workspaces = list(workspaces or [])
         self._undo_callback = undo_callback
+        self._version = str(version or "")
+        self._safe_mode = bool(safe_mode)
+        self._allow_sudo = bool(allow_sudo)
+        self._redact_secrets = bool(redact_secrets)
+        self._enable_snapshots = bool(enable_snapshots)
+        self._copy_fn = clipboard_callback or _copy_to_clipboard
+
         self._lock = threading.Lock()
         self._events: deque[TuiEvent] = deque(maxlen=300)
         self._scroll_from_bottom = 0
         self._hide_noise = False
         self._confirm_undo = False
+        self._select_mode = False
         self._dirty = threading.Event()
         self._stop = threading.Event()
-        # Maps 1-based screen row -> (TuiEvent, file_col_start, file_col_end)
-        self._row_hitmap: dict[int, tuple[TuiEvent, int, int]] = {}
+
+        # Maps 1-based screen row -> (TuiEvent, file_c1, file_c2, copy_c1, copy_c2)
+        self._row_hitmap: dict[int, tuple[TuiEvent, int, int, int, int]] = {}
+        # Clickable controls on header and footer: (row, col1, col2, action_id)
+        self._action_hitmap: list[tuple[int, int, int, str]] = []
         # Optional clickable bottom-center jump-to-latest pill: (row, col1, col2)
         self._jump_pill_hit: tuple[int, int, int] | None = None
+
         self._status_msg = ""
+        self._status_tone = "info"  # "info" | "ok" | "warn"
+        self._status_expires_at = 0.0
+
+    def _set_status(self, msg: str, *, tone: str = "info", ttl_sec: float = 3.0) -> None:
+        self._status_msg = msg
+        self._status_tone = tone
+        self._status_expires_at = (time.monotonic() + ttl_sec) if (msg and ttl_sec > 0) else 0.0
+
+    def _active_status(self) -> tuple[str, str]:
+        if self._status_msg and self._status_expires_at > 0 and time.monotonic() >= self._status_expires_at:
+            self._status_msg = ""
+            self._status_expires_at = 0.0
+        return self._status_msg, self._status_tone
 
     def push_event(self, ev: TuiEvent) -> None:
         with self._lock:
@@ -148,20 +291,275 @@ class FolderPassTUI:
         self._stop.set()
         self._dirty.set()
 
-    def _format_event_header(self, ev: TuiEvent, *, sticky: bool = False) -> tuple[str, int, int]:
-        has_body = bool(ev.body_lines)
+    def _showing_banner(self) -> bool:
+        return len(self._events) == 0
+
+    def _copy_secret(self, kind: str) -> None:
+        if kind == "url":
+            ok, _via = self._copy_fn(self._mcp_url)
+            if ok:
+                self._set_status("Copied URL", tone="ok")
+            else:
+                self._set_status("Clipboard unavailable (install xclip/wl-copy)", tone="warn")
+        elif kind == "pin":
+            ok, _via = self._copy_fn(self._pin_hint)
+            if ok:
+                self._set_status("Copied PIN", tone="ok")
+            else:
+                self._set_status("Clipboard unavailable (install xclip/wl-copy)", tone="warn")
+
+    def _copy_event(self, ev: TuiEvent) -> None:
+        ok, _via = self._copy_fn(ev.plain_text())
+        if ok:
+            label = f"#{ev.event_id}" if ev.event_id > 0 else (ev.index_label or ev.tag.strip())
+            self._set_status(f"Copied {label}", tone="ok")
+        else:
+            self._set_status("Clipboard unavailable", tone="warn")
+
+    def _trigger_action(self, action: str) -> None:
+        if action == "copy_url":
+            self._confirm_undo = False
+            self._copy_secret("url")
+        elif action == "copy_pin":
+            self._confirm_undo = False
+            self._copy_secret("pin")
+        elif action == "toggle_select":
+            self._confirm_undo = False
+            self._select_mode = not self._select_mode
+            if not self._select_mode:
+                self._set_status("Mouse clicks active", tone="ok", ttl_sec=2.0)
+        elif action == "toggle_filter":
+            self._hide_noise = not self._hide_noise
+            self._confirm_undo = False
+            self._set_status("Hiding probes/close" if self._hide_noise else "Showing all events", tone="info")
+        elif action == "toggle_all":
+            self._confirm_undo = False
+            expandable = [e for e in self._events if e.expandable]
+            any_top_closed = any(not e.expanded for e in expandable)
+            if any_top_closed:
+                for e in expandable:
+                    e.expanded = True
+            else:
+                nested = [c for e in expandable for c in e.children if c.expandable]
+                any_child_closed = any(not c.expanded for c in nested)
+                if any_child_closed:
+                    for c in nested:
+                        c.expanded = True
+                else:
+                    for e in expandable:
+                        e.expanded = False
+                        for c in e.children:
+                            c.expanded = False
+        elif action == "clear":
+            self._events.clear()
+            self._scroll_from_bottom = 0
+            self._confirm_undo = False
+            self._set_status("Cleared", tone="info", ttl_sec=2.0)
+        elif action == "undo":
+            if not self._undo_callback:
+                self._set_status("Undo unavailable", tone="warn")
+            elif not self._confirm_undo:
+                self._confirm_undo = True
+                self._set_status("Press [u] again to UNDO latest edit", tone="warn", ttl_sec=6.0)
+            else:
+                self._confirm_undo = False
+                try:
+                    msg = str(self._undo_callback())
+                    self._set_status(msg, tone="ok", ttl_sec=4.0)
+                except Exception as exc:
+                    self._set_status(f"Undo failed: {exc}", tone="warn", ttl_sec=4.0)
+
+    def _build_header_bar(self, width: int) -> str:
+        """Row 1: Brand + visible click-to-copy URL + masked click-to-copy PIN (no duplicates)."""
+        dot = f"{_GREEN}●{_RESET}{_BG_HEADER}"
+        ver_str = f" v{self._version}" if self._version else ""
+        brand = f" {dot} {_CYAN}{_BOLD}FolderPass{_RESET}{_BG_HEADER}{_GRAY}{ver_str}{_RESET}{_BG_HEADER}"
+        brand_vis = _visible_len(brand)
+
+        pin_lbl = f" PIN: {mask_pin(self._pin_hint)} "
+        pin_len = len(pin_lbl)
+
+        # Show the real URL openly, trimming smoothly only on very narrow terminals.
+        max_url_text = max(12, width - brand_vis - pin_len - 7)
+        url_disp = self._mcp_url
+        if len(url_disp) > max_url_text:
+            url_disp = url_disp[: max_url_text - 1] + "…"
+        url_lbl = f" {url_disp} "
+        url_len = len(url_lbl)
+
+        right_vis = url_len + 1 + pin_len + 1
+        if brand_vis + right_vis + 1 > width:
+            brand = f" {dot} {_CYAN}{_BOLD}FP{_RESET}{_BG_HEADER}"
+            brand_vis = _visible_len(brand)
+            max_url_text = max(10, width - brand_vis - pin_len - 7)
+            url_disp = self._mcp_url if len(self._mcp_url) <= max_url_text else (self._mcp_url[: max_url_text - 1] + "…")
+            url_lbl = f" {url_disp} "
+            url_len = len(url_lbl)
+            right_vis = url_len + 1 + pin_len + 1
+
+        gap = max(1, width - brand_vis - right_vis)
+        out = [f"{_BG_HEADER}{brand}{' ' * gap}"]
+        cur_col = brand_vis + gap + 1
+
+        # Clickable visible URL pill
+        c1_u = cur_col
+        c2_u = cur_col + url_len - 1
+        if c2_u <= width:
+            self._action_hitmap.append((1, c1_u, c2_u, "copy_url"))
+        out.append(f"{_BG_CHIP_URL}{url_lbl}{_RESET}{_BG_HEADER} ")
+        cur_col += url_len + 1
+
+        # Clickable masked PIN pill
+        c1_p = cur_col
+        c2_p = cur_col + pin_len - 1
+        if c2_p <= width:
+            self._action_hitmap.append((1, c1_p, c2_p, "copy_pin"))
+        out.append(f"{_BG_CHIP}{pin_lbl}{_RESET}{_BG_HEADER}")
+        cur_col += pin_len
+
+        rem = max(0, width - (cur_col - 1))
+        out.append(f"{_BG_HEADER}{' ' * rem}{_RESET}")
+        return _clip_ansi("".join(out), width)
+
+    def _build_banner_lines(self, width: int, body_h: int) -> list[str]:
+        """Minimal empty-state welcome card (shown only when feed is empty, zero repetition)."""
+        box_w = min(max(44, width - 6), 64)
+        inner_w = box_w - 2
+        pad_left = max(0, (width - box_w) // 2)
+        indent = " " * pad_left
+
+        def _row(content: str) -> str:
+            clipped = _clip_ansi(content, max(1, inner_w - 2))
+            vis = _visible_len(clipped)
+            fill = max(0, inner_w - vis)
+            return f"{indent}{_CYAN}│{_RESET}{_BG_BANNER}{clipped}{_BG_BANNER}{' ' * fill}{_RESET}{_CYAN}│{_RESET}"
+
+        top = f"{indent}{_CYAN}╭{'─' * inner_w}╮{_RESET}"
+        sep = f"{indent}{_BORDER}├{'─' * inner_w}┤{_RESET}"
+        bot = f"{indent}{_CYAN}╰{'─' * inner_w}╯{_RESET}"
+
+        mode_txt = (
+            f"{_GREEN}SAFE{_RESET}{_BG_BANNER}"
+            if self._safe_mode
+            else f"{_YELLOW}FULL{_RESET}{_BG_BANNER}"
+        )
+        sudo_txt = (
+            f"{_RED}ON{_RESET}{_BG_BANNER}"
+            if self._allow_sudo
+            else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+        )
+        ws_list = ", ".join(self._workspaces[:5])
+        if len(self._workspaces) > 5:
+            ws_list += f" +{len(self._workspaces) - 5}"
+
+        card = [
+            top,
+            _row(f"  {_CYAN}{_BOLD}F O L D E R P A S S   M C P{_RESET}{_BG_BANNER}"),
+            sep,
+            _row(f"  {_GRAY}Mode{_RESET}{_BG_BANNER}    {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  {_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}"),
+            _row(f"  {_GRAY}Mounts{_RESET}{_BG_BANNER}  {_WHITE}{len(self._workspaces)}{_RESET}{_BG_BANNER} {_GRAY}({ws_list or 'none'}){_RESET}{_BG_BANNER}"),
+            sep,
+            _row(f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(click URL or PIN above to copy){_RESET}{_BG_BANNER}"),
+            bot,
+        ]
+
+        if body_h > len(card):
+            top_pad = max(0, (body_h - len(card)) // 3)
+            return [""] * top_pad + card
+        return card
+
+    def _build_footer_bar(self, width: int, footer_row: int) -> str:
+        """Single crisp footer bar: live status on left, non-redundant clickable keys (or toast) on right."""
+        if self._select_mode:
+            msg = " SELECT MODE — drag to highlight & Ctrl+Shift+C  │  Press [m] for clicks "
+            clipped = _clip_ansi(msg, width)
+            pad = max(0, width - _visible_len(clipped))
+            return f"{_BG_SELECT_BAR}{clipped}{' ' * pad}{_RESET}"
+
+        scroll_lbl = "LIVE" if self._scroll_from_bottom == 0 else f"↑{self._scroll_from_bottom}"
+        scroll_dot = f"{_GREEN}●{_RESET}" if self._scroll_from_bottom == 0 else f"{_YELLOW}▲{_RESET}"
+        filt_lbl = f" {_YELLOW}FILTER{_RESET}{_BG_FOOTER}" if self._hide_noise else ""
+        status_msg, status_tone = self._active_status()
+        status_part = ""
+        if status_msg:
+            tone_col = _GREEN if status_tone == "ok" else (_YELLOW if status_tone == "warn" else _CYAN)
+            status_part = f"  {_GRAY}│{_RESET}{_BG_FOOTER} {tone_col}{status_msg}{_RESET}{_BG_FOOTER}"
+        left = (
+            f" {scroll_dot}{_BG_FOOTER} {_BOLD}{scroll_lbl}{_RESET}{_BG_FOOTER} "
+            f"{_GRAY}({len(self._events)}){_RESET}{_BG_FOOTER}{filt_lbl}{status_part}"
+        )
+
+        # Only unique actions here — URL & PIN live in top bar, banner shows when empty/cleared.
+        items = [
+            ("toggle_select", "[m]", "Select"),
+            ("toggle_filter", "[f]", "Filter"),
+            ("toggle_all", "[a]", "Expand"),
+            ("undo", "[u]", "Undo"),
+            ("clear", "[c]", "Clear"),
+        ]
+        compact = width < 82
+        sep_str = " " if compact else "  "
+        joiner = "" if compact else " "
+
+        # Reserve space for shortcuts on the right so they stay clickable even when a toast is shown.
+        chosen: list[tuple[str, str, str, str]] = []
+        used = 0
+        for action, key_lbl, name_lbl in items:
+            seg = f"{key_lbl}{joiner}{name_lbl}"
+            need = len(seg) + (len(sep_str) if chosen else 0)
+            if used + need > max(0, width - 18):
+                break
+            chosen.append((action, key_lbl, name_lbl, seg))
+            used += need
+
+        max_left = max(12, width - used - 3)
+        if _visible_len(left) > max_left:
+            left = _clip_ansi(left, max_left) + _BG_FOOTER
+        left_vis = _visible_len(left)
+
+        gap = max(1, width - left_vis - used - 1)
+        out = [f"{_BG_FOOTER}{left}{' ' * gap}"]
+        cur_col = left_vis + gap + 1
+        for idx, (action, key_lbl, name_lbl, seg) in enumerate(chosen):
+            if idx > 0:
+                out.append(f"{_BG_FOOTER}{sep_str}")
+                cur_col += len(sep_str)
+            c1 = cur_col
+            c2 = cur_col + len(seg) - 1
+            self._action_hitmap.append((footer_row, c1, c2, action))
+            out.append(f"{_CYAN}{_BOLD}{key_lbl}{_RESET}{_BG_FOOTER}{joiner}{name_lbl}")
+            cur_col += len(seg)
+
+        rem = max(0, width - (cur_col - 1))
+        out.append(f"{_BG_FOOTER}{' ' * rem}{_RESET}")
+        return _clip_ansi("".join(out), width)
+
+    def _format_event_header(
+        self,
+        ev: TuiEvent,
+        *,
+        sticky: bool = False,
+        nested_prefix: str = "",
+    ) -> tuple[str, int, int, int, int]:
+        has_body = ev.expandable
         if has_body:
             arrow = f"{_CYAN}{'▾' if ev.expanded else '▸'}{_RESET}"
         else:
             arrow = f"{_GRAY}·{_RESET}"
 
         bg = _BG_STICKY if sticky else ev.row_bg
-        eid_str = f"#{ev.event_id}" if ev.event_id > 0 else "  "
-        prefix = f"{bg}{_GRAY}{ev.ts} {eid_str:>3}{_RESET}{bg} {arrow}{bg} {ev.tag_color}{ev.tag}{_RESET}{bg} "
+        if nested_prefix:
+            idx_part = f"{_GRAY}{ev.index_label}{_RESET}{bg} " if ev.index_label else ""
+            prefix = f"{nested_prefix}{bg}{arrow}{bg} {idx_part}{ev.tag_color}{ev.tag}{_RESET}{bg} "
+        else:
+            eid_str = f"#{ev.event_id}" if ev.event_id > 0 else "  "
+            prefix = f"{bg}{_GRAY}{ev.ts} {eid_str:>3}{_RESET}{bg} {arrow}{bg} {ev.tag_color}{ev.tag}{_RESET}{bg} "
         prefix_vis = _visible_len(prefix)
 
         file_c1 = -1
         file_c2 = -1
+        copy_c1 = -1
+        copy_c2 = -1
         parts = [prefix]
         if ev.file_label:
             file_c1 = prefix_vis + 1
@@ -175,42 +573,79 @@ class FolderPassTUI:
 
         if ev.meta:
             parts.append(f"  {_GRAY}{ev.meta}{_RESET}{bg}")
+
+        if ev.expanded and ev.expandable:
+            cur_vis = _visible_len("".join(parts))
+            copy_lbl = " copy "
+            parts.append(f"  {_BG_CHIP_COPY}{copy_lbl}{_RESET}{bg}")
+            copy_c1 = cur_vis + 3
+            copy_c2 = copy_c1 + len(copy_lbl) - 1
+
         if sticky:
             parts.append(f"  {_CYAN}[click to collapse]{_RESET}{bg}")
 
-        return "".join(parts), file_c1, file_c2
+        return "".join(parts), file_c1, file_c2, copy_c1, copy_c2
 
-    def _build_lines(self, width: int) -> list[tuple[str, TuiEvent | None, int, int, TuiEvent | None]]:
-        """Build flattened display rows: (rendered_line, hit_event, file_c1, file_c2, owner_event)."""
-        rows: list[tuple[str, TuiEvent | None, int, int, TuiEvent | None]] = []
+    def _build_lines(
+        self, width: int
+    ) -> list[tuple[str, TuiEvent | None, int, int, int, int, TuiEvent | None]]:
+        """Build flattened display rows: `(line, hit_event, file_c1, file_c2, copy_c1, copy_c2, owner)`."""
+        rows: list[tuple[str, TuiEvent | None, int, int, int, int, TuiEvent | None]] = []
         for ev in self._events:
             if self._hide_noise and ev.tag.strip() in ("Probe", "Close", "Event"):
                 continue
-            has_body = bool(ev.body_lines)
-            hdr_line, file_c1, file_c2 = self._format_event_header(ev, sticky=False)
+            hdr_line, file_c1, file_c2, copy_c1, copy_c2 = self._format_event_header(ev, sticky=False)
             if ev.row_bg:
                 pad = max(0, width - _visible_len(hdr_line))
                 hdr_line = f"{hdr_line}{ev.row_bg}{' ' * pad}{_RESET}"
-            rows.append((hdr_line, ev, file_c1, file_c2, ev))
+            rows.append((hdr_line, ev, file_c1, file_c2, copy_c1, copy_c2, ev))
 
-            if has_body and ev.expanded:
+            if ev.expandable and ev.expanded:
                 bcol = ev.border_color or _BORDER
                 bar = "┃" if ev.border_color else "│"
                 corner = "┗" if ev.border_color else "╰"
                 horiz = "━" if ev.border_color else "─"
+                parent_bar = f"      {bcol}{bar}{_RESET} "
                 for ln in ev.body_lines:
-                    rows.append((f"      {bcol}{bar}{_RESET} {ln}", None, -1, -1, ev))
-                rows.append((f"      {bcol}{corner}{horiz * min(width - 8, 68)}{_RESET}", None, -1, -1, ev))
+                    rows.append((f"{parent_bar}{ln}", None, -1, -1, -1, -1, ev))
+                for child in ev.children:
+                    c_hdr, c_fc1, c_fc2, c_cp1, c_cp2 = self._format_event_header(
+                        child, sticky=False, nested_prefix=parent_bar + " "
+                    )
+                    rows.append((c_hdr, child, c_fc1, c_fc2, c_cp1, c_cp2, child))
+                    if child.body_lines and child.expanded:
+                        cbcol = child.border_color or _BORDER
+                        for cln in child.body_lines:
+                            rows.append((f"{parent_bar}   {cbcol}│{_RESET} {cln}", None, -1, -1, -1, -1, child))
+                        rows.append(
+                            (f"{parent_bar}   {cbcol}╰{'─' * min(max(12, width - 16), 60)}{_RESET}", None, -1, -1, -1, -1, child)
+                        )
+                rows.append((f"      {bcol}{corner}{horiz * min(width - 8, 68)}{_RESET}", None, -1, -1, -1, -1, ev))
 
         return rows
 
-    def _render(self) -> None:
-        size = shutil.get_terminal_size((100, 24))
-        width = max(50, size.columns)
-        height = max(10, size.lines)
-        body_h = height - 2
+    def _render_frame(self, width: int, height: int) -> str:
+        """Render the complete TUI frame into a string (used by live loop and unit tests)."""
+        width = max(50, width)
+        height = max(10, height)
+        body_h = max(1, height - 2)
 
-        with self._lock:
+        self._row_hitmap.clear()
+        self._action_hitmap.clear()
+        self._jump_pill_hit = None
+
+        out: list[str] = ["\033[H"]
+        out.append(f"{self._build_header_bar(width)}\033[K\r\n")
+
+        if self._showing_banner():
+            banner_rows = self._build_banner_lines(width, body_h)
+            for i in range(body_h):
+                if i < len(banner_rows):
+                    safe_line = _clip_ansi(banner_rows[i], width)
+                    out.append(f"{safe_line}{_RESET}\033[K\r\n")
+                else:
+                    out.append("\033[K\r\n")
+        else:
             all_rows = self._build_lines(width)
             total = len(all_rows)
             max_scroll = max(0, total - body_h)
@@ -221,21 +656,12 @@ class FolderPassTUI:
             start_idx = max(0, end_idx - body_h)
             visible = list(all_rows[start_idx:end_idx])
 
-            # Sticky header: if top visible row is inside an expanded card whose header scrolled off
-            if visible and visible[0][1] is None and visible[0][4] is not None and visible[0][4].expanded:
-                owner = visible[0][4]
-                sh_line, sh_c1, sh_c2 = self._format_event_header(owner, sticky=True)
-                visible[0] = (sh_line, owner, sh_c1, sh_c2, owner)
+            if visible and visible[0][1] is None and visible[0][6] is not None and visible[0][6].expanded:
+                owner = visible[0][6]
+                sh_line, sh_fc1, sh_fc2, sh_cp1, sh_cp2 = self._format_event_header(owner, sticky=True)
+                visible[0] = (sh_line, owner, sh_fc1, sh_fc2, sh_cp1, sh_cp2, owner)
 
-            # Build frame in memory and write once (flicker-free)
-            out: list[str] = ["\033[H"]
-            title = f" FolderPass MCP  │  {self._public_url}/mcp  │  PIN: {self._pin_hint}"
-            out.append(f"{_BG_BAR}{title[:width]:<{width}}{_RESET}\r\n")
-
-            self._row_hitmap.clear()
-            self._jump_pill_hit = None
             show_pill = self._scroll_from_bottom > 0 and body_h >= 3
-
             for i in range(body_h):
                 screen_row = i + 2
                 if show_pill and i == body_h - 1:
@@ -245,54 +671,63 @@ class FolderPassTUI:
                     out.append(f"{' ' * pad_left}{_BG_PILL}{pill_txt}{_RESET}\033[K\r\n")
                     continue
                 if i < len(visible):
-                    line, ev, fc1, fc2, _owner = visible[i]
+                    line, ev, fc1, fc2, cp1, cp2, _owner = visible[i]
                     if ev is not None:
-                        self._row_hitmap[screen_row] = (ev, fc1, fc2)
+                        self._row_hitmap[screen_row] = (ev, fc1, fc2, cp1, cp2)
                     safe_line = _clip_ansi(line, width)
                     out.append(f"{safe_line}{_RESET}\033[K\r\n")
                 else:
                     out.append("\033[K\r\n")
 
-            scroll_lbl = "LIVE" if self._scroll_from_bottom == 0 else f"↑{self._scroll_from_bottom}"
-            filt_lbl = " [FILTERED]" if self._hide_noise else ""
-            status = f"  │  {self._status_msg}" if self._status_msg else ""
-            footer = (
-                f" [{scroll_lbl}]{filt_lbl} Events: {len(self._events)}  │  "
-                f"Click ▸/▾ • Click file • [f] filter • [u] undo • [a] all • [c] clear • [Ctrl+C] quit{status}"
-            )
-            out.append(f"{_BG_BAR}{footer[:width]:<{width}}{_RESET}")
+        footer_row = 2 + body_h
+        out.append(f"{self._build_footer_bar(width, footer_row)}\033[K")
+        return "".join(out)
 
-        sys.stdout.write("".join(out))
+    def _render(self) -> None:
+        size = shutil.get_terminal_size((100, 24))
+        with self._lock:
+            frame = self._render_frame(size.columns, size.lines)
+        sys.stdout.write(frame)
         sys.stdout.flush()
 
     def _handle_click(self, btn: int, col: int, row: int, is_press: bool) -> None:
         if not is_press:
             return
         with self._lock:
-            if btn == 64:  # Wheel up
+            if btn == 64:
                 self._scroll_from_bottom += 3
                 return
-            if btn == 65:  # Wheel down
+            if btn == 65:
                 self._scroll_from_bottom = max(0, self._scroll_from_bottom - 3)
                 return
-            if btn != 0:  # Only left-click
+            if btn != 0:
                 return
+
+            for ar, c1, c2, action in self._action_hitmap:
+                if row == ar and c1 <= col <= c2:
+                    self._trigger_action(action)
+                    return
+
             if self._jump_pill_hit is not None:
                 pr, pc1, pc2 = self._jump_pill_hit
                 if row == pr and pc1 <= col <= pc2:
                     self._scroll_from_bottom = 0
-                    self._status_msg = ""
+                    self._set_status("", tone="info", ttl_sec=0.0)
                     return
+
             hit = self._row_hitmap.get(row)
             if not hit:
                 return
-            ev, fc1, fc2 = hit
+            ev, fc1, fc2, cp1, cp2 = hit
+            if cp1 > 0 and cp1 <= col <= cp2:
+                self._copy_event(ev)
+                return
             if ev.file_path and fc1 <= col <= fc2:
-                self._status_msg = f"Opened {os.path.basename(ev.file_path)}"
+                self._set_status(f"Opened {os.path.basename(ev.file_path)}", tone="info")
                 _open_file(ev.file_path)
-            elif ev.body_lines:
+            elif ev.expandable:
                 ev.expanded = not ev.expanded
-                self._status_msg = ""
+                self._set_status("", tone="info", ttl_sec=0.0)
 
     def _process_input(self, buf: str) -> str:
         while buf:
@@ -304,32 +739,31 @@ class FolderPassTUI:
                 self._dirty.set()
                 continue
 
-            if buf.startswith("\033[A"):  # Up arrow
+            if buf.startswith("\033[A"):
                 with self._lock:
                     self._scroll_from_bottom += 1
                 buf = buf[3:]
                 self._dirty.set()
                 continue
-            if buf.startswith("\033[B"):  # Down arrow
+            if buf.startswith("\033[B"):
                 with self._lock:
                     self._scroll_from_bottom = max(0, self._scroll_from_bottom - 1)
                 buf = buf[3:]
                 self._dirty.set()
                 continue
-            if buf.startswith("\033[5~"):  # Page Up
+            if buf.startswith("\033[5~"):
                 with self._lock:
                     self._scroll_from_bottom += 10
                 buf = buf[4:]
                 self._dirty.set()
                 continue
-            if buf.startswith("\033[6~"):  # Page Down
+            if buf.startswith("\033[6~"):
                 with self._lock:
                     self._scroll_from_bottom = max(0, self._scroll_from_bottom - 10)
                 buf = buf[4:]
                 self._dirty.set()
                 continue
             if buf.startswith("\033"):
-                # Incomplete escape sequence: wait for more bytes if short
                 if len(buf) < 16 and not any(c in buf[1:] for c in "mM~ABCD"):
                     return buf
                 buf = buf[1:]
@@ -337,49 +771,36 @@ class FolderPassTUI:
 
             ch = buf[0]
             buf = buf[1:]
-            if ch in ("\x03", "\x11"):  # Ctrl+C or Ctrl+Q
+            if ch in ("\x03", "\x11"):
                 self._stop.set()
                 return ""
-            if ch in ("a", "A"):
+
+            key_map = {
+                "y": "copy_url",
+                "Y": "copy_url",
+                "p": "copy_pin",
+                "P": "copy_pin",
+                "m": "toggle_select",
+                "M": "toggle_select",
+                "a": "toggle_all",
+                "A": "toggle_all",
+                "c": "clear",
+                "C": "clear",
+                "f": "toggle_filter",
+                "F": "toggle_filter",
+                "u": "undo",
+                "U": "undo",
+            }
+            action = key_map.get(ch)
+            if action:
                 with self._lock:
-                    expandable = [e for e in self._events if e.body_lines]
-                    any_closed = any(not e.expanded for e in expandable)
-                    for e in expandable:
-                        e.expanded = any_closed
-                self._dirty.set()
-            elif ch in ("c", "C"):
-                with self._lock:
-                    self._events.clear()
-                    self._scroll_from_bottom = 0
-                    self._confirm_undo = False
-                    self._status_msg = "Cleared"
-                self._dirty.set()
-            elif ch in ("f", "F"):
-                with self._lock:
-                    self._hide_noise = not self._hide_noise
-                    self._confirm_undo = False
-                    self._status_msg = "Hiding probes/close" if self._hide_noise else "Showing all events"
-                self._dirty.set()
-            elif ch in ("u", "U"):
-                with self._lock:
-                    if not self._undo_callback:
-                        self._status_msg = "Undo unavailable"
-                    elif not self._confirm_undo:
-                        self._confirm_undo = True
-                        self._status_msg = "Press 'u' again to UNDO latest edit (any other key cancels)"
-                    else:
-                        self._confirm_undo = False
-                        try:
-                            msg = str(self._undo_callback())
-                            self._status_msg = msg
-                        except Exception as exc:
-                            self._status_msg = f"Undo failed: {exc}"
+                    self._trigger_action(action)
                 self._dirty.set()
             else:
                 with self._lock:
                     if self._confirm_undo:
                         self._confirm_undo = False
-                        self._status_msg = "Undo cancelled"
+                        self._set_status("Undo cancelled", tone="info", ttl_sec=2.0)
                         self._dirty.set()
         return buf
 
@@ -388,6 +809,7 @@ class FolderPassTUI:
         old_settings = termios.tcgetattr(fd)
         buf = ""
         last_size = shutil.get_terminal_size((100, 24))
+        last_mouse_on = True
         prev_winch = None
 
         def _on_winch(_signum: int, _frame: Any) -> None:
@@ -417,6 +839,19 @@ class FolderPassTUI:
                     data = os.read(fd, 1024).decode("utf-8", errors="ignore")
                     if data:
                         buf = self._process_input(buf + data)
+
+                with self._lock:
+                    want_mouse = not self._select_mode
+                    if self._status_msg and self._status_expires_at > 0 and time.monotonic() >= self._status_expires_at:
+                        self._status_msg = ""
+                        self._status_expires_at = 0.0
+                        self._dirty.set()
+
+                if want_mouse != last_mouse_on:
+                    sys.stdout.write(_MOUSE_ON if want_mouse else _MOUSE_OFF)
+                    sys.stdout.flush()
+                    last_mouse_on = want_mouse
+
                 if self._dirty.is_set():
                     self._dirty.clear()
                     self._render()

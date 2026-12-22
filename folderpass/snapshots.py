@@ -82,6 +82,7 @@ class SnapshotStore:
         operation: str,
         dest_workspace: str = "",
         dest_rel_path: str = "",
+        batch_id: str = "",
     ) -> str | None:
         """Capture pre-mutation state of `target` and return a snapshot ID."""
         if not self.enabled:
@@ -116,6 +117,8 @@ class SnapshotStore:
             if dest_rel_path:
                 entry["dest_workspace"] = dest_workspace or workspace
                 entry["dest_rel_path"] = dest_rel_path
+            if batch_id:
+                entry["batch_id"] = batch_id
 
             entries = self._read_entries_locked()
             entries.append(entry)
@@ -217,3 +220,26 @@ class SnapshotStore:
                 "rel_path": rel_path,
                 "operation": entry.get("operation"),
             }
+
+    def undo_batch(
+        self,
+        workspaces: Mapping[str, WorkspaceSpec],
+        batch_id: str,
+    ) -> list[dict[str, Any]]:
+        """Restore all active snapshots created during `batch_id` in reverse order."""
+        bid = str(batch_id or "").strip()
+        if not bid:
+            raise SnapshotError("batch_id must be non-empty")
+        with self._lock:
+            entries = self._read_entries_locked()
+            matching_ids = [
+                str(e["id"])
+                for e in reversed(entries)
+                if e.get("batch_id") == bid and not e.get("undone")
+            ]
+        if not matching_ids:
+            raise SnapshotError(f"No active snapshots found for batch '{bid}'")
+        results: list[dict[str, Any]] = []
+        for sid in matching_ids:
+            results.append(self.undo(workspaces, snapshot_id=sid))
+        return results

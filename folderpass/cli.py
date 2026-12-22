@@ -95,6 +95,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         allow_sudo=bool(args.allow_sudo),
         sudo_approval_timeout=int(args.sudo_approval_timeout),
         sudo_deny_cooldown=int(args.sudo_deny_cooldown),
+        max_batch_chars=int(args.max_batch_chars),
         redact_secrets=not bool(args.no_redact),
         enable_snapshots=not bool(args.no_snapshots),
         max_snapshots=int(args.max_snapshots),
@@ -127,6 +128,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             pin_hint=pin if generated_pin else pin,
             workspaces=sorted(workspaces),
             undo_callback=_undo_latest,
+            version=__version__,
+            safe_mode=settings.safe_mode,
+            allow_sudo=settings.allow_sudo,
+            redact_secrets=settings.redact_secrets,
+            enable_snapshots=settings.enable_snapshots,
         )
         ctx.console.attach_tui(tui)
         srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
@@ -278,16 +284,17 @@ def _cmd_undo(args: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(args.state_dir)
     store = SnapshotStore(state_dir=state_dir)
 
-    if args.list or (not args.latest and not args.snapshot_id):
+    if args.list or (not args.latest and not args.snapshot_id and not getattr(args, "batch", None)):
         snaps = store.list_snapshots(limit=int(args.limit))
         if not snaps:
             print(f"No snapshots found in {store.snapshots_dir}")
             return 0
         for item in snaps:
             flag = "undone" if item.get("undone") else "active"
+            batch_part = f"  batch={item['batch_id']}" if item.get("batch_id") else ""
             print(
                 f"{item['id']}  [{flag:6s}]  {item['ts']}  "
-                f"{item['operation']:16s}  {item['workspace']}:{item['rel_path']}"
+                f"{item['operation']:16s}  {item['workspace']}:{item['rel_path']}{batch_part}"
             )
         return 0
 
@@ -295,6 +302,18 @@ def _cmd_undo(args: argparse.Namespace) -> int:
     workspaces, _ = WorkspaceConfigLoader(config_path=cfg_path, static_workspaces=cli_ws).load()
     if not workspaces:
         raise ConfigError("undo restore requires --config or --workspace so target paths can be verified")
+
+    if getattr(args, "batch", None):
+        try:
+            restored = store.undo_batch(workspaces, batch_id=str(args.batch))
+        except SnapshotError as exc:
+            raise ConfigError(str(exc)) from exc
+        for res in restored:
+            print(
+                f"UNDO_OK batch={args.batch} snapshot={res['snapshot_id']} "
+                f"action={res['action']} target={res['workspace']}:{res['rel_path']}"
+            )
+        return 0
 
     target_id = None if args.latest else args.snapshot_id
     try:
@@ -315,11 +334,16 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         if rec.get("event") == "sudo_elevation":
             dec = str(rec.get("decision") or ("approved" if rec.get("ok") else "error")).upper()
             status = f"SUDO:{dec}"
+        elif rec.get("event") == "batch_ops":
+            bkind = str(rec.get("batch_kind") or "batch").replace("batch_", "").upper()
+            status = f"BATCH:{bkind}" if rec.get("ok") else f"BATCH:{bkind}:ERR"
         else:
             status = "OK" if rec.get("ok") else "ERR"
         tool = rec.get("tool") or rec.get("event")
         target = f"{rec['workspace']}:{rec['path']}" if rec.get("workspace") and rec.get("path") else (f"{rec['workspace']} #" if rec.get("event") == "sudo_elevation" and rec.get("workspace") else (f"{rec['workspace']}:" if rec.get("workspace") else ""))
         extra = ""
+        if rec.get("batch_id"):
+            extra += f" batch={rec['batch_id']}"
         if rec.get("command"):
             extra += f" cmd={rec['command']!r}"
         if rec.get("exit_code") is not None:
@@ -377,6 +401,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="Cooldown seconds after a denied/cancelled sudo prompt (default: 20)",
     )
+    p_serve.add_argument(
+        "--max-batch-chars",
+        type=int,
+        default=80000,
+        help="Default max outbound response characters for batch_ops (default: 80000, max: 160000)",
+    )
     p_serve.add_argument("--no-redact", action="store_true", help="Disable outbound Secret Shield redaction")
     p_serve.add_argument("--no-snapshots", action="store_true", help="Disable pre-edit shadow snapshots")
     p_serve.add_argument("--verbose-http", action="store_true", help="Also print routine /mcp HTTP request lines")
@@ -397,6 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_undo = sub.add_parser("undo", help="List or restore automatic pre-edit file snapshots")
     p_undo.add_argument("snapshot_id", nargs="?", default=None, help="Specific snapshot ID to restore")
     p_undo.add_argument("--latest", action="store_true", help="Restore the newest active snapshot")
+    p_undo.add_argument("--batch", default=None, help="Restore all active snapshots created by a batch_id")
     p_undo.add_argument("--list", action="store_true", help="List recorded snapshots")
     p_undo.add_argument("--limit", type=int, default=20, help="Max entries to show with --list")
     p_undo.add_argument("--config", "-c", default=None, help="Path to workspaces.json")

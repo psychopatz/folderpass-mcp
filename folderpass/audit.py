@@ -33,6 +33,11 @@ class AuditLogger:
         reason: str = "",
         command: str = "",
         exit_code: int | None = None,
+        batch_id: str = "",
+        batch_kind: str = "",
+        media_kind: str = "",
+        block_count: int = 0,
+        payload_bytes: int = 0,
     ) -> None:
         record: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -45,6 +50,16 @@ class AuditLogger:
             record["workspace"] = workspace
         if path:
             record["path"] = path
+        if batch_id:
+            record["batch_id"] = batch_id
+        if batch_kind:
+            record["batch_kind"] = batch_kind
+        if media_kind:
+            record["media_kind"] = media_kind
+        if block_count:
+            record["block_count"] = int(block_count)
+        if payload_bytes:
+            record["payload_bytes"] = int(payload_bytes)
         if decision:
             record["decision"] = decision
         if reason:
