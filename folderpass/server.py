@@ -29,6 +29,57 @@ from .tools import ToolRegistry
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
 SCOPES_SUPPORTED = ["mcp:tools", "ACCESS_VIEW_MANAGE_MCP_CONTENT"]
 
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROXY_HEADERS = (
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "Forwarded",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+    "X-Real-IP",
+)
+_ALLOWED_EXTENSION_SCHEMES = frozenset(
+    {"chrome-extension", "moz-extension", "edge-extension", "safari-web-extension"}
+)
+
+
+def parse_local_mcp_path(path: str) -> str | None:
+    """Parse `/local/<token>/mcp` and return `<token>`, or None if path does not match."""
+    if not path or not path.startswith("/local/"):
+        return None
+    parts = path.split("/")
+    # Expected: ["", "local", "<token>", "mcp"]
+    if len(parts) == 4 and parts[1] == "local" and parts[3] == "mcp" and parts[2]:
+        return parts[2]
+    return None
+
+
+def _redact_log_path(path: str) -> str:
+    """Mask embedded `/local/<token>/...` path secrets before writing HTTP logs."""
+    if path.startswith("/local/"):
+        parts = path.split("/")
+        if len(parts) >= 4 and parts[2]:
+            return "/".join(["", "local", "<redacted>", *parts[3:]])
+        return "/local/<redacted>"
+    return path
+
+
+def _is_allowed_local_origin(origin: str) -> bool:
+    """Allow absent Origin, browser extension origins, or loopback origins; block web pages."""
+    raw = str(origin or "").strip()
+    if not raw:
+        return True
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in _ALLOWED_EXTENSION_SCHEMES:
+        return bool(parsed.netloc)
+    if scheme in ("http", "https"):
+        host = (parsed.hostname or "").strip().lower()
+        return host in _LOOPBACK_HOSTS
+    return False
+
 
 class BodyReadError(Exception):
     """Raised when an HTTP request body is malformed or exceeds size limits."""
@@ -163,13 +214,15 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         return self.server.ctx  # type: ignore[attr-defined]
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Never print query strings so OAuth authorization codes/states stay out of logs.
-        clean_path = urlparse(getattr(self, "path", "/") or "/").path or "/"
+        # Never print query strings or embedded local tokens in logs.
+        raw_path = urlparse(getattr(self, "path", "/") or "/").path or "/"
+        clean_path = _redact_log_path(raw_path)
         status = str(args[1]) if len(args) > 1 else "-"
         method = getattr(self, "command", "-") or "-"
+        is_mcp_path = raw_path == "/mcp" or parse_local_mcp_path(raw_path) is not None
         if (
             not self.ctx.settings.verbose_http
-            and clean_path == "/mcp"
+            and is_mcp_path
             and method == "POST"
             and status == "200"
             and getattr(self, "_logged_tool_call", False)
@@ -203,7 +256,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+            "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
         )
         self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
 
@@ -215,10 +268,12 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         content_type: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
         head_only: bool = False,
+        include_cors: bool = True,
     ) -> None:
         self.close_connection = True
         self.send_response(status)
-        self._send_cors_headers()
+        if include_cors:
+            self._send_cors_headers()
         self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(body)))
         if content_type:
@@ -237,6 +292,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         *,
         extra_headers: Mapping[str, str] | None = None,
         head_only: bool = False,
+        include_cors: bool = True,
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(
@@ -245,6 +301,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             content_type="application/json; charset=utf-8",
             extra_headers=extra_headers,
             head_only=head_only,
+            include_cors=include_cors,
         )
 
     def _send_html(self, status: int, document: str) -> None:
@@ -293,11 +350,67 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             return b""
         return _read_exact(self.rfile, length)
 
+    def _check_local_guard(self) -> tuple[bool, str]:
+        """Enforce loopback peer, zero proxy headers, loopback Host, and non-web Origin."""
+        peer_ip = str((self.client_address[0] if self.client_address else "") or "").strip()
+        if peer_ip not in _LOOPBACK_PEERS:
+            return False, "Local endpoint requires a direct loopback connection"
+        for hdr in _PROXY_HEADERS:
+            if self.headers.get(hdr):
+                return False, f"Proxied requests ({hdr}) are not allowed on local endpoint"
+        host_norm = normalize_host(self.headers.get("Host") or "")
+        if host_norm and host_norm not in _LOOPBACK_HOSTS:
+            return False, "Invalid Host header for local endpoint"
+        origin = self.headers.get("Origin") or ""
+        if not _is_allowed_local_origin(origin):
+            return False, "Cross-origin web access is denied on local endpoint"
+        return True, ""
+
+    def _authorize_local_mcp(self, token: str, *, head_only: bool = False) -> bool:
+        """Validate loopback security guards and active RAM-only local exposure token."""
+        ok_guard, reason = self._check_local_guard()
+        if not ok_guard:
+            self.ctx.audit.log("local_access_denied", ok=False, error=reason)
+            if head_only:
+                self._send_bytes(HTTPStatus.FORBIDDEN, b"", head_only=True, include_cors=False)
+            else:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "forbidden", "message": reason},
+                    include_cors=False,
+                )
+            return False
+
+        if not self.ctx.oauth.is_valid_local_token(token):
+            if head_only:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"", head_only=True)
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return False
+        return True
+
     def do_OPTIONS(self) -> None:
+        path = urlparse(self.path).path
+        if path.startswith("/local/"):
+            ok_guard, reason = self._check_local_guard()
+            if not ok_guard:
+                self.ctx.audit.log("local_access_denied", ok=False, error=reason)
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "forbidden", "message": reason},
+                    include_cors=False,
+                )
+                return
         self._send_bytes(HTTPStatus.NO_CONTENT, b"")
 
     def do_HEAD(self) -> None:
         path = urlparse(self.path).path
+        local_token = parse_local_mcp_path(path)
+        if local_token is not None:
+            if not self._authorize_local_mcp(local_token, head_only=True):
+                return
+            self._send_bytes(HTTPStatus.OK, b"", head_only=True)
+            return
         if path == "/mcp":
             if not self._check_bearer():
                 self._send_unauthorized(head_only=True)
@@ -355,6 +468,17 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             self._render_authorize_form(qs, error_msg="")
             return
 
+        local_token = parse_local_mcp_path(path)
+        if local_token is not None:
+            if not self._authorize_local_mcp(local_token):
+                return
+            self._send_bytes(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                b"",
+                extra_headers={"Allow": "POST, DELETE, OPTIONS"},
+            )
+            return
+
         if path == "/mcp":
             if not self._check_bearer():
                 self._send_unauthorized()
@@ -369,6 +493,10 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/":
             workspaces = self.ctx.config_loader.get_workspaces()
             exp_snap = self.ctx.exposure.snapshot()
+            all_exps = {
+                s.provider: {"state": s.state, "auth_mode": s.auth_mode}
+                for s in self.ctx.exposure.snapshots()
+            }
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -387,6 +515,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                         "provider": exp_snap.provider,
                         "state": exp_snap.state,
                     },
+                    "dynamic_exposures": all_exps,
                 },
             )
             return
@@ -405,6 +534,12 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/token":
             self._handle_token()
             return
+        local_token = parse_local_mcp_path(path)
+        if local_token is not None:
+            if not self._authorize_local_mcp(local_token):
+                return
+            self._handle_mcp_rpc()
+            return
         if path == "/mcp":
             if not self._check_bearer():
                 self._send_unauthorized()
@@ -415,7 +550,14 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
     def do_DELETE(self) -> None:
-        if urlparse(self.path).path == "/mcp":
+        path = urlparse(self.path).path
+        local_token = parse_local_mcp_path(path)
+        if local_token is not None:
+            if not self._authorize_local_mcp(local_token):
+                return
+            self._send_json(HTTPStatus.OK, {"status": "session_closed"})
+            return
+        if path == "/mcp":
             if not self._check_bearer():
                 self._send_unauthorized()
                 return

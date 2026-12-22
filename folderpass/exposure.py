@@ -1,15 +1,16 @@
 """Universal, registry-driven dynamic exposure pipeline for FolderPass MCP.
 
-Allows spinning up an on-demand secondary HTTPS tunnel (starting with Cloudflare
-Quick Tunnels via `cloudflared`) side-by-side with the primary tunnel/server,
-paired with an isolated, RAM-only, host-bound Bearer token that can be copied,
-rotated, or revoked instantly from the TUI or CLI.
+Supports independent on-demand secondary ingresses side-by-side with the primary
+tunnel/server, each managed through the same self-registering TunnelProvider
+interface and isolated RAM-only token lifecycle:
+  - `cloudflare`: Cloudflare Quick Tunnel (`*.trycloudflare.com`) + host-bound Bearer header
+  - `local`: Loopback-only browser-extension endpoint (`http://127.0.0.1:<port>/local/<token>/mcp`)
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -18,13 +19,14 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 from .audit import AuditLogger
 from .oauth import OAuthStore
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.IGNORECASE)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any], timeout_sec: float = 2.0) -> None:
@@ -72,7 +74,7 @@ def _extract_host(url: str) -> str:
 
 @dataclass(frozen=True)
 class TunnelHandle:
-    """Running tunnel instance returned by a TunnelProvider."""
+    """Running exposure instance returned by a TunnelProvider."""
 
     provider: str
     public_url: str
@@ -86,6 +88,7 @@ class TunnelProvider(ABC):
 
     name: str = ""
     label: str = ""
+    auth_mode: str = "header"  # "header" (Authorization: Bearer) | "path" (/local/<token>/mcp)
 
     @abstractmethod
     def check_available(self) -> tuple[bool, str]:
@@ -99,7 +102,7 @@ class TunnelProvider(ABC):
         cancel_event: threading.Event,
         timeout_sec: float = 25.0,
     ) -> TunnelHandle:
-        """Start a dynamic tunnel forwarding to `local_url` and return its handle."""
+        """Start a dynamic exposure forwarding to `local_url` and return its handle."""
 
 
 _PROVIDER_REGISTRY: dict[str, type[TunnelProvider]] = {}
@@ -133,6 +136,7 @@ class CloudflareQuickTunnelProvider(TunnelProvider):
 
     name = "cloudflare"
     label = "Cloudflare"
+    auth_mode = "header"
 
     def _find_binary(self) -> str | None:
         found = shutil.which("cloudflared")
@@ -243,15 +247,56 @@ class CloudflareQuickTunnelProvider(TunnelProvider):
         )
 
 
+@register_exposure_provider
+class LocalLoopbackProvider(TunnelProvider):
+    """Zero-process loopback-only exposure for local browser extensions (e.g. MCP SuperAssistant)."""
+
+    name = "local"
+    label = "Local"
+    auth_mode = "path"
+
+    def check_available(self) -> tuple[bool, str]:
+        return True, "loopback"
+
+    def start(
+        self,
+        local_url: str,
+        *,
+        cancel_event: threading.Event,
+        timeout_sec: float = 25.0,
+    ) -> TunnelHandle:
+        if cancel_event.is_set():
+            raise RuntimeError("Cancelled")
+        base = str(local_url or "http://127.0.0.1:8787").rstrip("/")
+        host = _extract_host(base) or "127.0.0.1"
+        alive = [True]
+
+        def _stop() -> None:
+            alive[0] = False
+
+        def _is_alive() -> bool:
+            return alive[0]
+
+        return TunnelHandle(
+            provider=self.name,
+            public_url=base,
+            host=host,
+            stop=_stop,
+            is_alive=_is_alive,
+        )
+
+
 @dataclass(frozen=True)
 class ExposureSnapshot:
-    """Immutable view of the active dynamic exposure state for TUI/HTTP/CLI."""
+    """Immutable view of one dynamic exposure slot for TUI/HTTP/CLI."""
 
     provider: str = "cloudflare"
     label: str = "Cloudflare"
     state: str = "off"  # "off" | "starting" | "active" | "error"
+    auth_mode: str = "header"  # "header" | "path"
     public_url: str = ""
     mcp_url: str = ""
+    display_url: str = ""
     host: str = ""
     token: str = ""
     error: str = ""
@@ -262,8 +307,18 @@ class ExposureSnapshot:
         return self.state == "active" and bool(self.public_url) and bool(self.token)
 
 
+@dataclass
+class _ExposureSlot:
+    provider: str
+    snapshot: ExposureSnapshot
+    generation: int = 0
+    handle: TunnelHandle | None = None
+    cancel_event: threading.Event | None = None
+    worker: threading.Thread | None = None
+
+
 class ExposureManager:
-    """Thread-safe controller for on-demand dynamic tunnel exposure + isolated Bearer auth."""
+    """Thread-safe multi-slot controller for on-demand dynamic exposures + isolated RAM-only tokens."""
 
     def __init__(
         self,
@@ -272,6 +327,7 @@ class ExposureManager:
         oauth_store: OAuthStore,
         audit_logger: AuditLogger | None = None,
         default_provider: str = "cloudflare",
+        managed_providers: Sequence[str] | None = None,
         startup_timeout_sec: float = 25.0,
         provider_factory: Callable[[str], TunnelProvider] | None = None,
     ) -> None:
@@ -283,21 +339,55 @@ class ExposureManager:
         self._provider_factory = provider_factory or get_exposure_provider
 
         self._lock = threading.Lock()
-        self._generation = 0
-        self._handle: TunnelHandle | None = None
-        self._cancel_event: threading.Event | None = None
-        self._worker: threading.Thread | None = None
         self._listeners: list[Callable[[ExposureSnapshot, str], None]] = []
+        self._slots: dict[str, _ExposureSlot] = {}
 
-        label = self._resolve_label(self._default_provider)
-        self._snapshot = ExposureSnapshot(provider=self._default_provider, label=label, state="off")
+        if managed_providers is not None:
+            ordered = [str(p).strip().lower() for p in managed_providers if str(p).strip()]
+        else:
+            registered = list_exposure_providers()
+            ordered = []
+            if self._default_provider:
+                ordered.append(self._default_provider)
+            for name in registered:
+                if name not in ordered:
+                    ordered.append(name)
 
-    def _resolve_label(self, provider_name: str) -> str:
+        self._provider_order: list[str] = ordered or [self._default_provider]
+        for prov_name in self._provider_order:
+            self._ensure_slot_locked(prov_name)
+
+    def _resolve_meta(self, provider_name: str) -> tuple[str, str]:
         try:
             prov = self._provider_factory(provider_name)
-            return prov.label or provider_name.capitalize()
+            label = prov.label or provider_name.capitalize()
+            auth_mode = getattr(prov, "auth_mode", "header") or "header"
+            return label, auth_mode
         except Exception:
-            return provider_name.capitalize() or "Tunnel"
+            return (provider_name.capitalize() or "Tunnel"), "header"
+
+    def _ensure_slot_locked(self, provider_name: str) -> _ExposureSlot:
+        key = str(provider_name or self._default_provider).strip().lower()
+        slot = self._slots.get(key)
+        if slot is None:
+            label, auth_mode = self._resolve_meta(key)
+            slot = _ExposureSlot(
+                provider=key,
+                snapshot=ExposureSnapshot(
+                    provider=key,
+                    label=label,
+                    state="off",
+                    auth_mode=auth_mode,
+                ),
+            )
+            self._slots[key] = slot
+            if key not in self._provider_order:
+                self._provider_order.append(key)
+        return slot
+
+    def providers(self) -> list[str]:
+        with self._lock:
+            return list(self._provider_order)
 
     def subscribe(self, callback: Callable[[ExposureSnapshot, str], None]) -> None:
         with self._lock:
@@ -312,93 +402,105 @@ class ExposureManager:
             except Exception:
                 pass
 
-    def snapshot(self) -> ExposureSnapshot:
+    def _refresh_slot_locked(self, slot: _ExposureSlot) -> ExposureSnapshot:
+        snap = slot.snapshot
+        handle = slot.handle
+        if snap.state == "active" and handle is not None and not handle.is_alive():
+            if snap.token:
+                self._oauth.revoke_ephemeral_token(snap.token)
+            slot.handle = None
+            snap = ExposureSnapshot(
+                provider=snap.provider,
+                label=snap.label,
+                state="error",
+                auth_mode=snap.auth_mode,
+                error="Tunnel disconnected unexpectedly",
+                generation=snap.generation,
+            )
+            slot.snapshot = snap
+        return snap
+
+    def snapshot(self, provider: str | None = None) -> ExposureSnapshot:
+        key = str(provider or self._default_provider).strip().lower()
         with self._lock:
-            snap = self._snapshot
-            handle = self._handle
-            if snap.state == "active" and handle is not None and not handle.is_alive():
-                # Tunnel died unexpectedly; immediately revoke its token so stale credentials cannot linger.
-                if snap.token:
-                    self._oauth.revoke_ephemeral_token(snap.token)
-                self._handle = None
-                snap = ExposureSnapshot(
-                    provider=snap.provider,
-                    label=snap.label,
-                    state="error",
-                    error="Tunnel disconnected unexpectedly",
-                    generation=snap.generation,
-                )
-                self._snapshot = snap
-            return snap
+            slot = self._ensure_slot_locked(key)
+            return self._refresh_slot_locked(slot)
+
+    def snapshots(self) -> list[ExposureSnapshot]:
+        with self._lock:
+            return [self._refresh_slot_locked(self._ensure_slot_locked(name)) for name in self._provider_order]
 
     def active_hosts(self) -> set[str]:
-        snap = self.snapshot()
-        return {snap.host} if (snap.state == "active" and snap.host) else set()
+        hosts: set[str] = set()
+        for snap in self.snapshots():
+            if snap.state == "active" and snap.host and snap.auth_mode == "header" and snap.host not in _LOOPBACK_HOSTS:
+                hosts.add(snap.host)
+        return hosts
 
-    def _teardown_locked(self) -> tuple[TunnelHandle | None, str]:
-        """Cancel any pending startup, revoke active token, and detach handle (caller holds lock)."""
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-            self._cancel_event = None
-        old_token = self._snapshot.token
+    def _teardown_slot_locked(self, slot: _ExposureSlot) -> tuple[TunnelHandle | None, str]:
+        """Cancel pending startup, revoke active token, and detach handle for one slot (caller holds lock)."""
+        if slot.cancel_event is not None:
+            slot.cancel_event.set()
+            slot.cancel_event = None
+        old_token = slot.snapshot.token
         if old_token:
             self._oauth.revoke_ephemeral_token(old_token)
-        old_handle = self._handle
-        self._handle = None
+        old_handle = slot.handle
+        slot.handle = None
         return old_handle, old_token
 
     def enable(self, provider: str | None = None, *, wait: bool = False) -> ExposureSnapshot:
-        """Start (or reuse) a dynamic tunnel exposure and mint an isolated host-bound Bearer token."""
+        """Start (or reuse) a dynamic exposure slot and mint its isolated RAM-only token."""
         prov_name = str(provider or self._default_provider).strip().lower()
         try:
             prov_obj = self._provider_factory(prov_name)
         except Exception as exc:
-            snap = ExposureSnapshot(
-                provider=prov_name,
-                label=prov_name.capitalize() or "Tunnel",
-                state="error",
-                error=str(exc),
-                generation=self._generation,
-            )
             with self._lock:
-                self._snapshot = snap
+                slot = self._ensure_slot_locked(prov_name)
+                snap = ExposureSnapshot(
+                    provider=prov_name,
+                    label=prov_name.capitalize() or "Tunnel",
+                    state="error",
+                    auth_mode=slot.snapshot.auth_mode,
+                    error=str(exc),
+                    generation=slot.generation,
+                )
+                slot.snapshot = snap
             self._notify(snap, "error")
             return snap
 
         label = prov_obj.label or prov_name.capitalize()
+        auth_mode = getattr(prov_obj, "auth_mode", "header") or "header"
         old_handle: TunnelHandle | None = None
 
         with self._lock:
-            if (
-                self._snapshot.state == "active"
-                and self._snapshot.provider == prov_name
-                and self._handle is not None
-                and self._handle.is_alive()
-            ):
-                return self._snapshot
-            if self._snapshot.state == "starting" and self._snapshot.provider == prov_name:
-                worker = self._worker
-                snap = self._snapshot
+            slot = self._ensure_slot_locked(prov_name)
+            if slot.snapshot.state == "active" and slot.handle is not None and slot.handle.is_alive():
+                return slot.snapshot
+            if slot.snapshot.state == "starting":
+                worker = slot.worker
+                snap = slot.snapshot
             else:
-                old_handle, _ = self._teardown_locked()
-                self._generation += 1
-                gen = self._generation
+                old_handle, _ = self._teardown_slot_locked(slot)
+                slot.generation += 1
+                gen = slot.generation
                 cancel_ev = threading.Event()
-                self._cancel_event = cancel_ev
+                slot.cancel_event = cancel_ev
                 snap = ExposureSnapshot(
                     provider=prov_name,
                     label=label,
                     state="starting",
+                    auth_mode=auth_mode,
                     generation=gen,
                 )
-                self._snapshot = snap
+                slot.snapshot = snap
                 worker = threading.Thread(
                     target=self._run_start,
-                    args=(prov_obj, gen, cancel_ev),
+                    args=(prov_name, prov_obj, gen, cancel_ev),
                     name=f"folderpass-expose-{prov_name}-{gen}",
                     daemon=True,
                 )
-                self._worker = worker
+                slot.worker = worker
                 worker.start()
 
         if old_handle is not None:
@@ -410,11 +512,18 @@ class ExposureManager:
         self._notify(snap, "starting")
         if wait and worker is not None:
             worker.join(timeout=self._startup_timeout_sec + 5.0)
-            return self.snapshot()
+            return self.snapshot(prov_name)
         return snap
 
-    def _run_start(self, prov_obj: TunnelProvider, gen: int, cancel_ev: threading.Event) -> None:
-        label = prov_obj.label or prov_obj.name.capitalize()
+    def _run_start(
+        self,
+        prov_name: str,
+        prov_obj: TunnelProvider,
+        gen: int,
+        cancel_ev: threading.Event,
+    ) -> None:
+        label = prov_obj.label or prov_name.capitalize()
+        auth_mode = getattr(prov_obj, "auth_mode", "header") or "header"
         try:
             handle = prov_obj.start(
                 self._local_url,
@@ -426,47 +535,61 @@ class ExposureManager:
             should_notify = False
             snap: ExposureSnapshot | None = None
             with self._lock:
-                if self._generation == gen and not cancel_ev.is_set():
+                slot = self._ensure_slot_locked(prov_name)
+                if slot.generation == gen and not cancel_ev.is_set():
                     snap = ExposureSnapshot(
-                        provider=prov_obj.name,
+                        provider=prov_name,
                         label=label,
                         state="error",
+                        auth_mode=auth_mode,
                         error=err_msg,
                         generation=gen,
                     )
-                    self._snapshot = snap
-                    self._cancel_event = None
+                    slot.snapshot = snap
+                    slot.cancel_event = None
                     should_notify = True
             if should_notify and snap is not None:
                 if self._audit is not None:
-                    self._audit.log("exposure_error", ok=False, provider=prov_obj.name, error=err_msg[:180])
+                    self._audit.log("exposure_error", ok=False, provider=prov_name, error=err_msg[:180])
                 self._notify(snap, "error")
             return
 
-        # Commit handle only if this generation is still current.
+        # Commit handle only if this slot's generation is still current.
         stale = False
         snap_active: ExposureSnapshot | None = None
         with self._lock:
-            if self._generation != gen or cancel_ev.is_set():
+            slot = self._ensure_slot_locked(prov_name)
+            if slot.generation != gen or cancel_ev.is_set():
                 stale = True
             else:
+                token_mode = "local_path" if auth_mode == "path" else "bearer"
                 token = self._oauth.mint_ephemeral_token(
                     allowed_host=handle.host,
-                    label=f"exposure:{prov_obj.name}",
+                    label=f"exposure:{prov_name}",
+                    mode=token_mode,
                 )
-                self._handle = handle
-                self._cancel_event = None
+                if auth_mode == "path":
+                    mcp_url = f"{handle.public_url}/local/{token}/mcp"
+                    display_url = f"{handle.public_url}/local/••••••••/mcp"
+                else:
+                    mcp_url = f"{handle.public_url}/mcp"
+                    display_url = mcp_url
+
+                slot.handle = handle
+                slot.cancel_event = None
                 snap_active = ExposureSnapshot(
-                    provider=prov_obj.name,
+                    provider=prov_name,
                     label=label,
                     state="active",
+                    auth_mode=auth_mode,
                     public_url=handle.public_url,
-                    mcp_url=f"{handle.public_url}/mcp",
+                    mcp_url=mcp_url,
+                    display_url=display_url,
                     host=handle.host,
                     token=token,
                     generation=gen,
                 )
-                self._snapshot = snap_active
+                slot.snapshot = snap_active
 
         if stale:
             try:
@@ -479,35 +602,38 @@ class ExposureManager:
             self._audit.log(
                 "exposure_enabled",
                 ok=True,
-                provider=prov_obj.name,
+                provider=prov_name,
                 host=snap_active.host,
             )
         if snap_active is not None:
             self._notify(snap_active, "activated")
 
     def rotate(self, provider: str | None = None, *, wait: bool = False) -> ExposureSnapshot:
-        """Immediately revoke current URL/token and generate a fresh tunnel + Bearer token."""
-        target_provider = str(provider or self._snapshot.provider or self._default_provider).strip().lower()
-        self.revoke()
+        """Immediately revoke current URL/token for one provider and generate a fresh one."""
+        target_provider = str(provider or self._default_provider).strip().lower()
+        self.revoke(target_provider)
         return self.enable(target_provider, wait=wait)
 
-    def revoke(self) -> ExposureSnapshot:
-        """Immediately revoke the ephemeral Bearer token and terminate the active tunnel."""
+    def revoke(self, provider: str | None = None) -> ExposureSnapshot:
+        """Immediately revoke the ephemeral token and stop the tunnel for a single provider slot."""
+        target_provider = str(provider or self._default_provider).strip().lower()
         with self._lock:
-            prev_provider = self._snapshot.provider or self._default_provider
-            prev_label = self._snapshot.label or self._resolve_label(prev_provider)
-            was_live = self._snapshot.state in ("starting", "active", "error")
-            prev_host = self._snapshot.host
-            self._generation += 1
-            gen = self._generation
-            old_handle, _old_token = self._teardown_locked()
+            slot = self._ensure_slot_locked(target_provider)
+            prev_label = slot.snapshot.label or self._resolve_meta(target_provider)[0]
+            prev_auth_mode = slot.snapshot.auth_mode
+            was_live = slot.snapshot.state in ("starting", "active", "error")
+            prev_host = slot.snapshot.host
+            slot.generation += 1
+            gen = slot.generation
+            old_handle, _old_token = self._teardown_slot_locked(slot)
             snap = ExposureSnapshot(
-                provider=prev_provider,
+                provider=target_provider,
                 label=prev_label,
                 state="off",
+                auth_mode=prev_auth_mode,
                 generation=gen,
             )
-            self._snapshot = snap
+            slot.snapshot = snap
 
         if old_handle is not None:
             try:
@@ -517,9 +643,13 @@ class ExposureManager:
 
         if was_live:
             if self._audit is not None:
-                self._audit.log("exposure_revoked", ok=True, provider=prev_provider, host=prev_host)
+                self._audit.log("exposure_revoked", ok=True, provider=target_provider, host=prev_host)
             self._notify(snap, "revoked")
         return snap
 
+    def revoke_all(self) -> None:
+        for name in self.providers():
+            self.revoke(name)
+
     def close(self) -> None:
-        self.revoke()
+        self.revoke_all()

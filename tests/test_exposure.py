@@ -1,4 +1,4 @@
-"""Tests for FolderPass universal dynamic exposure pipeline, host-bound Bearer auth, and TUI controls."""
+"""Tests for FolderPass universal dynamic exposure pipeline (Cloudflare + Local), security guards, and TUI controls."""
 
 from __future__ import annotations
 
@@ -19,19 +19,26 @@ from folderpass.config import ServerSettings
 from folderpass.exposure import (
     CloudflareQuickTunnelProvider,
     ExposureManager,
+    LocalLoopbackProvider,
     TunnelHandle,
     TunnelProvider,
     get_exposure_provider,
     list_exposure_providers,
 )
 from folderpass.oauth import OAuthStore, normalize_host
-from folderpass.server import FolderPassContext, FolderPassHTTPServer
+from folderpass.server import (
+    FolderPassContext,
+    FolderPassHTTPServer,
+    _redact_log_path,
+    parse_local_mcp_path,
+)
 from folderpass.tui import FolderPassTUI, TuiEvent, _strip_ansi
 
 
-class _FakeTunnelProvider(TunnelProvider):
+class _FakeCloudflareProvider(TunnelProvider):
     name = "cloudflare"
     label = "Cloudflare"
+    auth_mode = "header"
 
     def __init__(self) -> None:
         self.counter = 0
@@ -69,42 +76,74 @@ class _FakeTunnelProvider(TunnelProvider):
         )
 
 
+def _fake_factory(cf_provider: _FakeCloudflareProvider):
+    def _factory(name: str) -> TunnelProvider:
+        key = name.strip().lower()
+        if key == "cloudflare":
+            return cf_provider
+        return get_exposure_provider(key)
+
+    return _factory
+
+
 class ExposureRegistryAndAuthTests(unittest.TestCase):
-    def test_cloudflare_provider_is_self_registered(self) -> None:
-        self.assertIn("cloudflare", list_exposure_providers())
-        prov = get_exposure_provider("cloudflare")
-        self.assertIsInstance(prov, CloudflareQuickTunnelProvider)
+    def test_cloudflare_and_local_providers_are_self_registered(self) -> None:
+        providers = list_exposure_providers()
+        self.assertIn("cloudflare", providers)
+        self.assertIn("local", providers)
+        self.assertIsInstance(get_exposure_provider("cloudflare"), CloudflareQuickTunnelProvider)
+        self.assertIsInstance(get_exposure_provider("local"), LocalLoopbackProvider)
         with self.assertRaises(ValueError):
             get_exposure_provider("nonexistent_tunnel")
 
-    def test_normalize_host_strips_ports_and_lists(self) -> None:
+    def test_normalize_host_and_local_path_helpers(self) -> None:
         self.assertEqual(normalize_host("Foo.Tunnel.Example:443, proxy.local"), "foo.tunnel.example")
         self.assertEqual(normalize_host("[::1]:8787"), "::1")
         self.assertEqual(normalize_host("127.0.0.1:8787"), "127.0.0.1")
 
-    def test_ephemeral_token_is_ram_only_and_host_bound(self) -> None:
+        self.assertEqual(parse_local_mcp_path("/local/fp_loc_abc123/mcp"), "fp_loc_abc123")
+        self.assertIsNone(parse_local_mcp_path("/local/fp_loc_abc123/other"))
+        self.assertIsNone(parse_local_mcp_path("/local//mcp"))
+        self.assertIsNone(parse_local_mcp_path("/mcp"))
+
+        self.assertEqual(_redact_log_path("/local/fp_loc_secret/mcp"), "/local/<redacted>/mcp")
+        self.assertNotIn("fp_loc_secret", _redact_log_path("/local/fp_loc_secret/mcp"))
+        self.assertEqual(_redact_log_path("/mcp"), "/mcp")
+
+    def test_ephemeral_tokens_are_ram_only_host_bound_and_mode_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
             store = OAuthStore(pin="TestPin123456789", state_dir=state_dir, ephemeral=False)
-            tok = store.mint_ephemeral_token(allowed_host="alpha.tunnel.example")
-            self.assertTrue(tok.startswith("fp_exp_"))
+            bearer_tok = store.mint_ephemeral_token(allowed_host="alpha.tunnel.example", mode="bearer")
+            local_tok = store.mint_ephemeral_token(allowed_host="127.0.0.1", mode="local_path")
 
-            # Accepted only on its bound host
-            self.assertTrue(store.is_valid_bearer(f"Bearer {tok}", request_host="alpha.tunnel.example"))
-            self.assertTrue(store.is_valid_bearer(f"Bearer {tok}", request_host="ALPHA.tunnel.example:443"))
-            self.assertFalse(store.is_valid_bearer(f"Bearer {tok}", request_host="primary.tunnel.example"))
-            self.assertFalse(store.is_valid_bearer(f"Bearer {tok}", request_host="127.0.0.1:8787"))
-            self.assertFalse(store.is_valid_bearer(f"Bearer {tok}", request_host=""))
+            self.assertTrue(bearer_tok.startswith("fp_exp_"))
+            self.assertTrue(local_tok.startswith("fp_loc_"))
+
+            # Bearer token accepted only on its bound host, NEVER as a local path token
+            self.assertTrue(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="alpha.tunnel.example"))
+            self.assertTrue(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="ALPHA.tunnel.example:443"))
+            self.assertFalse(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="primary.tunnel.example"))
+            self.assertFalse(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="127.0.0.1:8787"))
+            self.assertFalse(store.is_valid_local_token(bearer_tok))
+
+            # Local path token accepted ONLY by is_valid_local_token, NEVER as Authorization: Bearer
+            self.assertTrue(store.is_valid_local_token(local_tok))
+            self.assertFalse(store.is_valid_bearer(f"Bearer {local_tok}", request_host="127.0.0.1"))
+            self.assertFalse(store.is_valid_bearer(f"Bearer {local_tok}", request_host="alpha.tunnel.example"))
 
             # Never written to disk
             store.register_client({"client_name": "persist-check"})
             tokens_file = state_dir / "tokens.json"
             self.assertTrue(tokens_file.is_file())
-            self.assertNotIn(tok, tokens_file.read_text(encoding="utf-8"))
+            raw_disk = tokens_file.read_text(encoding="utf-8")
+            self.assertNotIn(bearer_tok, raw_disk)
+            self.assertNotIn(local_tok, raw_disk)
 
-            # Revocation is immediate
-            self.assertTrue(store.revoke_ephemeral_token(tok))
-            self.assertFalse(store.is_valid_bearer(f"Bearer {tok}", request_host="alpha.tunnel.example"))
+            # Revocation is immediate and independent
+            self.assertTrue(store.revoke_ephemeral_token(local_tok))
+            self.assertFalse(store.is_valid_local_token(local_tok))
+            self.assertTrue(store.is_valid_bearer(f"Bearer {bearer_tok}", request_host="alpha.tunnel.example"))
 
 
 class MultiIngressExposureServerTests(unittest.TestCase):
@@ -129,14 +168,15 @@ class MultiIngressExposureServerTests(unittest.TestCase):
             enable_snapshots=True,
         )
         self.ctx = FolderPassContext(settings)
-        self.fake_provider = _FakeTunnelProvider()
+        self.fake_cf = _FakeCloudflareProvider()
+        self.server = FolderPassHTTPServer(("127.0.0.1", 0), self.ctx)
+        actual_port = int(self.server.server_address[1])
         self.ctx.exposure = ExposureManager(
-            local_url="http://127.0.0.1:8787",
+            local_url=f"http://127.0.0.1:{actual_port}",
             oauth_store=self.ctx.oauth,
             audit_logger=self.ctx.audit,
-            provider_factory=lambda _name: self.fake_provider,
+            provider_factory=_fake_factory(self.fake_cf),
         )
-        self.server = FolderPassHTTPServer(("127.0.0.1", 0), self.ctx)
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._thread.start()
 
@@ -164,7 +204,7 @@ class MultiIngressExposureServerTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_side_by_side_primary_and_cloudflare_respect_settings_rotate_and_revoke(self) -> None:
+    def test_side_by_side_primary_cloudflare_and_local_with_independent_lifecycles(self) -> None:
         # Mint a primary OAuth token directly to simulate an active Gemini Web session.
         code = self.ctx.oauth.create_auth_code(
             client_id="gemini",
@@ -178,13 +218,27 @@ class MultiIngressExposureServerTests(unittest.TestCase):
         assert oauth_toks is not None
         primary_bearer = oauth_toks["access_token"]
 
-        # Enable dynamic Cloudflare exposure
-        snap1 = self.ctx.exposure.enable("cloudflare", wait=True)
-        self.assertTrue(snap1.is_active)
-        self.assertEqual(snap1.host, "unit-test-1.cf-tunnel.example")
-        self.assertEqual(snap1.mcp_url, "https://unit-test-1.cf-tunnel.example/mcp")
+        # While Local is OFF, /local/<anything>/mcp returns 404
+        st_off, _, _ = self._request(
+            "POST",
+            "/local/fp_loc_nonexistent/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_off, 404)
 
-        # Host-aware OAuth protected-resource metadata works side-by-side
+        # Enable BOTH Cloudflare and Local simultaneously
+        cf1 = self.ctx.exposure.enable("cloudflare", wait=True)
+        loc1 = self.ctx.exposure.enable("local", wait=True)
+        self.assertTrue(cf1.is_active)
+        self.assertTrue(loc1.is_active)
+        self.assertEqual(cf1.auth_mode, "header")
+        self.assertEqual(loc1.auth_mode, "path")
+        self.assertIn(f"/local/{loc1.token}/mcp", loc1.mcp_url)
+        self.assertIn("/local/••••••••/mcp", loc1.display_url)
+        self.assertNotIn(loc1.token, loc1.display_url)
+
+        # Host-aware OAuth protected-resource metadata still works for primary and Cloudflare
         st_ng, _, raw_ng = self._request(
             "GET",
             "/.well-known/oauth-protected-resource",
@@ -196,92 +250,155 @@ class MultiIngressExposureServerTests(unittest.TestCase):
         st_cf, _, raw_cf = self._request(
             "GET",
             "/.well-known/oauth-protected-resource",
-            headers={"X-Forwarded-Host": snap1.host},
+            headers={"X-Forwarded-Host": cf1.host},
         )
         self.assertEqual(st_cf, 200)
-        self.assertEqual(json.loads(raw_cf)["resource"], snap1.mcp_url)
+        self.assertEqual(json.loads(raw_cf)["resource"], cf1.mcp_url)
 
-        # CF Bearer works on CF host AND respects current non-safe settings (run_command exposed)
-        st_list, _, raw_list = self._request(
+        # Local Streamable HTTP works cleanly from a Chrome extension Origin (no Authorization header needed)
+        local_path = f"/local/{loc1.token}/mcp"
+        ext_headers = {
+            "Content-Type": "application/json",
+            "Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+        }
+        st_opt, hdrs_opt, _ = self._request("OPTIONS", local_path, headers=ext_headers)
+        self.assertEqual(st_opt, 204)
+        self.assertIn("Last-Event-ID", hdrs_opt.get("access-control-allow-headers", ""))
+
+        st_get, hdrs_get, _ = self._request("GET", local_path, headers=ext_headers)
+        self.assertEqual(st_get, 405)
+        self.assertIn("POST", hdrs_get.get("allow", ""))
+
+        st_loc_list, _, raw_loc_list = self._request(
+            "POST",
+            local_path,
+            body=json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}),
+            headers=ext_headers,
+        )
+        self.assertEqual(st_loc_list, 200)
+        loc_tools = {t["name"] for t in json.loads(raw_loc_list)["result"]["tools"]}
+        self.assertIn("run_command", loc_tools)
+        self.assertIn("batch_ops", loc_tools)
+
+        st_del, _, _ = self._request("DELETE", local_path, headers=ext_headers)
+        self.assertEqual(st_del, 200)
+
+        # Cloudflare Bearer ALSO works simultaneously and respects non-safe settings
+        st_cf_list, _, raw_cf_list = self._request(
             "POST",
             "/mcp",
-            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            body=json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}}),
             headers={
-                "Authorization": f"Bearer {snap1.token}",
+                "Authorization": f"Bearer {cf1.token}",
                 "Content-Type": "application/json",
-                "X-Forwarded-Host": snap1.host,
+                "X-Forwarded-Host": cf1.host,
             },
         )
-        self.assertEqual(st_list, 200)
-        tool_names = {t["name"] for t in json.loads(raw_list)["result"]["tools"]}
-        self.assertIn("run_command", tool_names)
-        self.assertIn("list_workspaces", tool_names)
+        self.assertEqual(st_cf_list, 200)
+        self.assertIn("run_command", {t["name"] for t in json.loads(raw_cf_list)["result"]["tools"]})
 
-        # Security: CF Bearer is REJECTED on the primary host
-        st_cross, _, _ = self._request(
+        # Security checks on Local endpoint:
+        # 1) Reject proxy / tunnel forwarding headers (ngrok / Cloudflare cannot reach /local/...)
+        for hdr_name, hdr_val in (
+            ("X-Forwarded-For", "203.0.113.10"),
+            ("X-Forwarded-Host", cf1.host),
+            ("CF-Connecting-IP", "203.0.113.10"),
+        ):
+            st_p, hdrs_p, _ = self._request(
+                "POST",
+                local_path,
+                body=json.dumps({"jsonrpc": "2.0", "id": 12, "method": "ping", "params": {}}),
+                headers={"Content-Type": "application/json", hdr_name: hdr_val},
+            )
+            self.assertEqual(st_p, 403, f"Expected 403 when {hdr_name} is set")
+            self.assertNotIn("access-control-allow-origin", hdrs_p)
+
+        # 2) Reject non-loopback Host header (DNS rebinding guard)
+        st_host, hdrs_host, _ = self._request(
+            "POST",
+            local_path,
+            body=json.dumps({"jsonrpc": "2.0", "id": 13, "method": "ping", "params": {}}),
+            headers={"Content-Type": "application/json", "Host": "attacker.example:8787"},
+        )
+        self.assertEqual(st_host, 403)
+        self.assertNotIn("access-control-allow-origin", hdrs_host)
+
+        # 3) Reject cross-origin website requests on both OPTIONS and POST
+        for method in ("OPTIONS", "POST"):
+            st_web, hdrs_web, _ = self._request(
+                method,
+                local_path,
+                body=json.dumps({"jsonrpc": "2.0", "id": 14, "method": "ping", "params": {}}) if method == "POST" else None,
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            self.assertEqual(st_web, 403)
+            self.assertNotIn("access-control-allow-origin", hdrs_web)
+
+        # 4) Cross-mode token isolation: Cloudflare token rejected on /local/..., Local token rejected on /mcp
+        st_cf_on_loc, _, _ = self._request(
+            "POST",
+            f"/local/{cf1.token}/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 15, "method": "ping", "params": {}}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_cf_on_loc, 404)
+
+        st_loc_on_mcp, _, _ = self._request(
             "POST",
             "/mcp",
-            body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}),
-            headers={
-                "Authorization": f"Bearer {snap1.token}",
-                "Content-Type": "application/json",
-                "X-Forwarded-Host": "primary.tunnel.example",
-            },
+            body=json.dumps({"jsonrpc": "2.0", "id": 16, "method": "ping", "params": {}}),
+            headers={"Authorization": f"Bearer {loc1.token}", "Content-Type": "application/json"},
         )
-        self.assertEqual(st_cross, 401)
+        self.assertEqual(st_loc_on_mcp, 401)
 
-        # Rotate generates brand-new URL + token and immediately revokes the old token
-        snap2 = self.ctx.exposure.rotate(wait=True)
-        self.assertTrue(snap2.is_active)
-        self.assertNotEqual(snap2.host, snap1.host)
-        self.assertNotEqual(snap2.token, snap1.token)
-        self.assertIn(snap1.host, self.fake_provider.stopped)
+        # Rotate Local: old Local token dies (404), new Local works (200), Cloudflare stays completely untouched!
+        loc2 = self.ctx.exposure.rotate("local", wait=True)
+        self.assertTrue(loc2.is_active)
+        self.assertNotEqual(loc2.token, loc1.token)
 
-        st_old, _, _ = self._request(
+        st_old_loc, _, _ = self._request(
+            "POST",
+            local_path,
+            body=json.dumps({"jsonrpc": "2.0", "id": 17, "method": "ping", "params": {}}),
+            headers=ext_headers,
+        )
+        self.assertEqual(st_old_loc, 404)
+
+        st_new_loc, _, _ = self._request(
+            "POST",
+            f"/local/{loc2.token}/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 18, "method": "ping", "params": {}}),
+            headers=ext_headers,
+        )
+        self.assertEqual(st_new_loc, 200)
+
+        # Revoke Cloudflare: Cloudflare dies (401), Local AND Primary OAuth both stay alive (200)!
+        self.ctx.exposure.revoke("cloudflare")
+        self.assertIn(cf1.host, self.fake_cf.stopped)
+        st_cf_dead, _, _ = self._request(
             "POST",
             "/mcp",
-            body=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}}),
+            body=json.dumps({"jsonrpc": "2.0", "id": 19, "method": "ping", "params": {}}),
             headers={
-                "Authorization": f"Bearer {snap1.token}",
+                "Authorization": f"Bearer {cf1.token}",
                 "Content-Type": "application/json",
-                "X-Forwarded-Host": snap1.host,
+                "X-Forwarded-Host": cf1.host,
             },
         )
-        self.assertEqual(st_old, 401)
+        self.assertEqual(st_cf_dead, 401)
 
-        st_new, _, _ = self._request(
+        st_loc_still_ok, _, _ = self._request(
             "POST",
-            "/mcp",
-            body=json.dumps({"jsonrpc": "2.0", "id": 4, "method": "ping", "params": {}}),
-            headers={
-                "Authorization": f"Bearer {snap2.token}",
-                "Content-Type": "application/json",
-                "X-Forwarded-Host": snap2.host,
-            },
+            f"/local/{loc2.token}/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 20, "method": "ping", "params": {}}),
+            headers=ext_headers,
         )
-        self.assertEqual(st_new, 200)
-
-        # Revoke kills CF exposure while primary OAuth session remains untouched
-        snap_off = self.ctx.exposure.revoke()
-        self.assertEqual(snap_off.state, "off")
-        self.assertIn(snap2.host, self.fake_provider.stopped)
-
-        st_revoked, _, _ = self._request(
-            "POST",
-            "/mcp",
-            body=json.dumps({"jsonrpc": "2.0", "id": 5, "method": "ping", "params": {}}),
-            headers={
-                "Authorization": f"Bearer {snap2.token}",
-                "Content-Type": "application/json",
-                "X-Forwarded-Host": snap2.host,
-            },
-        )
-        self.assertEqual(st_revoked, 401)
+        self.assertEqual(st_loc_still_ok, 200)
 
         st_primary, _, _ = self._request(
             "POST",
             "/mcp",
-            body=json.dumps({"jsonrpc": "2.0", "id": 6, "method": "ping", "params": {}}),
+            body=json.dumps({"jsonrpc": "2.0", "id": 21, "method": "ping", "params": {}}),
             headers={
                 "Authorization": f"Bearer {primary_bearer}",
                 "Content-Type": "application/json",
@@ -299,12 +416,13 @@ class TuiExposureInteractionTests(unittest.TestCase):
             self.copied.append(text)
             return True, "test-clip"
 
+        self.local_base = "http://" + "127.0.0.1:8787"
         self.store = OAuthStore(pin="TuiPin1234567890", ephemeral=True)
-        self.fake_provider = _FakeTunnelProvider()
+        self.fake_cf = _FakeCloudflareProvider()
         self.manager = ExposureManager(
-            local_url="http://127.0.0.1:8787",
+            local_url=self.local_base,
             oauth_store=self.store,
-            provider_factory=lambda _name: self.fake_provider,
+            provider_factory=_fake_factory(self.fake_cf),
         )
         self.tui = FolderPassTUI(
             public_url="https://primary.tunnel.example",
@@ -320,63 +438,83 @@ class TuiExposureInteractionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.manager.close()
 
-    def _wait_active(self, expected_host: str | None = None) -> None:
+    def _wait_active(self, provider: str, expected_token_not: str = "") -> None:
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            snap = self.manager.snapshot()
-            if snap.is_active and (expected_host is None or snap.host == expected_host):
+            snap = self.manager.snapshot(provider)
+            if snap.is_active and (not expected_token_not or snap.token != expected_token_not):
                 return
             time.sleep(0.02)
-        self.fail(f"Timed out waiting for exposure active (current={self.manager.snapshot()})")
+        self.fail(f"Timed out waiting for {provider} active (current={self.manager.snapshot(provider)})")
 
-    def test_banner_enable_auto_copies_url_masks_key_rotates_and_revokes(self) -> None:
-        # Initially OFF: banner shows Enable & Copy button and Row 1 shows +Cloudflare
-        frame_off = _strip_ansi(self.tui._render_frame(110, 24))
-        self.assertIn("Enable & Copy", frame_off)
-        self.assertIn("Cloudflare OFF", frame_off)
+    def test_banner_and_header_support_cloudflare_and_local_side_by_side(self) -> None:
+        # Initially both OFF: banner shows Cloudflare & Local Enable & Copy; Row 1 shows +Cloudflare and +Local
+        frame_off = _strip_ansi(self.tui._render_frame(120, 26))
+        self.assertIn("Cloudflare", frame_off)
+        self.assertIn("Local", frame_off)
         self.assertIn("+Cloudflare", frame_off)
+        self.assertIn("+Local", frame_off)
 
-        # Click the banner button (not Row 1) to enable
-        banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable")
-        self.tui._handle_click(0, banner_hit[1], banner_hit[0], is_press=True)
-        self._wait_active("unit-test-1.cf-tunnel.example")
+        # Click banner Enable & Copy for Local
+        loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable:local")
+        self.tui._handle_click(0, loc_banner_hit[1], loc_banner_hit[0], is_press=True)
+        self._wait_active("local")
 
-        snap1 = self.manager.snapshot()
-        self.assertEqual(self.copied[-1], snap1.mcp_url)
+        loc1 = self.manager.snapshot("local")
+        self.assertEqual(self.copied[-1], loc1.mcp_url)
 
-        # Active frame shows Cloudflare URL in Row 2, NEVER leaks raw token
-        frame_on = _strip_ansi(self.tui._render_frame(110, 24))
-        self.assertIn("Cloudflare", frame_on)
-        self.assertIn(snap1.mcp_url, frame_on)
-        self.assertIn("Key: ••••••••", frame_on)
-        self.assertNotIn(snap1.token, frame_on)
+        # Local row renders masked URL (NEVER raw token) and omits Key chip
+        frame_loc = _strip_ansi(self.tui._render_frame(120, 26))
+        expected_masked = f"{self.local_base}/local/••••••••/mcp"
+        self.assertIn(expected_masked, frame_loc)
+        self.assertNotIn(loc1.token, frame_loc)
+        row2_actions = {h[3] for h in self.tui._action_hitmap if h[0] == 2}
+        self.assertEqual(row2_actions, {"expose_copy_url:local", "expose_rotate:local", "expose_revoke:local"})
 
-        # Click Key chip in Row 2 -> copies raw Bearer token
-        key_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_copy_key")
-        self.tui._handle_click(0, key_hit[1], key_hit[0], is_press=True)
-        self.assertEqual(self.copied[-1], snap1.token)
+        # Enable Cloudflare simultaneously via Row 1 +Cloudflare pill
+        cf_pill = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[3] == "expose_enable:cloudflare")
+        self.tui._handle_click(0, cf_pill[1], cf_pill[0], is_press=True)
+        self._wait_active("cloudflare")
 
-        # Click Rotate chip in Row 2 -> generates new URL + auto-copies new URL
-        rot_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_rotate")
-        self.tui._handle_click(0, rot_hit[1], rot_hit[0], is_press=True)
-        self._wait_active("unit-test-2.cf-tunnel.example")
-        snap2 = self.manager.snapshot()
-        self.assertNotEqual(snap2.token, snap1.token)
-        self.assertEqual(self.copied[-1], snap2.mcp_url)
+        cf1 = self.manager.snapshot("cloudflare")
+        self.assertEqual(self.copied[-1], cf1.mcp_url)
 
-        # Event row hitmap accounts for Row 2 accurately (first event sits on Row 3)
-        ev = TuiEvent(1, "17:00:00", "Read  ", "\033[36m", "ok", body_lines=["line1"], expanded=False)
+        # Both bars active: Cloudflare on Row 2 (with Key chip), Local on Row 3, first event lands on Row 4!
+        ev = TuiEvent(1, "18:00:00", "Read  ", "\033[36m", "ok", body_lines=["line1"], expanded=False)
         self.tui.push_event(ev)
-        self.tui._render_frame(110, 24)
-        self.assertIn(3, self.tui._row_hitmap)
-        self.assertIs(self.tui._row_hitmap[3][0], ev)
+        frame_both = _strip_ansi(self.tui._render_frame(120, 26))
+        self.assertIn(cf1.mcp_url, frame_both)
+        self.assertIn("Key: ••••••••", frame_both)
+        self.assertNotIn(cf1.token, frame_both)
+        self.assertNotIn(loc1.token, frame_both)
+        self.assertIn(4, self.tui._row_hitmap)
+        self.assertIs(self.tui._row_hitmap[4][0], ev)
 
-        # Click Revoke chip in Row 2 -> stops tunnel & hides Row 2
-        rev_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_revoke")
-        self.tui._handle_click(0, rev_hit[1], rev_hit[0], is_press=True)
-        self.assertEqual(self.manager.snapshot().state, "off")
-        self.tui._render_frame(110, 24)
-        # First event moves back to Row 2 when exposure bar disappears
+        # Click Cloudflare Key chip (Row 2) -> copies Cloudflare Bearer token
+        key_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_copy_key:cloudflare")
+        self.tui._handle_click(0, key_hit[1], key_hit[0], is_press=True)
+        self.assertEqual(self.copied[-1], cf1.token)
+
+        # Rotate Local (Row 3) -> generates new token + auto-copies new Local URL
+        rot_loc = next(h for h in self.tui._action_hitmap if h[0] == 3 and h[3] == "expose_rotate:local")
+        self.tui._handle_click(0, rot_loc[1], rot_loc[0], is_press=True)
+        self._wait_active("local", expected_token_not=loc1.token)
+        loc2 = self.manager.snapshot("local")
+        self.assertEqual(self.copied[-1], loc2.mcp_url)
+
+        # Revoke Cloudflare (Row 2) -> Local moves up to Row 2, event moves up to Row 3
+        rev_cf = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_revoke:cloudflare")
+        self.tui._handle_click(0, rev_cf[1], rev_cf[0], is_press=True)
+        self.assertEqual(self.manager.snapshot("cloudflare").state, "off")
+        self.assertTrue(self.manager.snapshot("local").is_active)
+        self.tui._render_frame(120, 26)
+        self.assertIn(3, self.tui._row_hitmap)
+
+        # Revoke Local (now Row 2) -> event moves back to Row 2
+        rev_loc = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_revoke:local")
+        self.tui._handle_click(0, rev_loc[1], rev_loc[0], is_press=True)
+        self.assertEqual(self.manager.snapshot("local").state, "off")
+        self.tui._render_frame(120, 26)
         self.assertIn(2, self.tui._row_hitmap)
 
 

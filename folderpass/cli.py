@@ -114,11 +114,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     server = FolderPassHTTPServer((settings.host, settings.port), ctx)
     listen_base = f"http://{settings.host}:{settings.port}"
     ext_base = public_url or listen_base
-    expose_provider = (getattr(args, "expose", None) or "").strip().lower()
-    if expose_provider and expose_provider not in list_exposure_providers():
-        raise ConfigError(
-            f"Unknown --expose provider '{expose_provider}'. Available: {', '.join(list_exposure_providers())}"
-        )
+    raw_expose = (getattr(args, "expose", None) or "").strip()
+    expose_providers = [p.strip().lower() for p in raw_expose.split(",") if p.strip()]
+    avail_providers = list_exposure_providers()
+    for prov in expose_providers:
+        if prov not in avail_providers:
+            raise ConfigError(
+                f"Unknown --expose provider '{prov}'. Available: {', '.join(avail_providers)}"
+            )
 
     if bool(args.tui) and sys.stdout.isatty() and sys.stdin.isatty():
         import threading
@@ -144,8 +147,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         ctx.console.attach_tui(tui)
         srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
         srv_thread.start()
-        if expose_provider:
-            ctx.exposure.enable(expose_provider, wait=False)
+        for prov in expose_providers:
+            ctx.exposure.enable(prov, wait=False)
         try:
             tui.run()
         except KeyboardInterrupt:
@@ -180,13 +183,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("Controls        : type 'c'+Enter to collapse/expand cards, 'e [id]'+Enter to view full diff/output", flush=True)
     ctx.console.start_interactive_controls()
 
-    if expose_provider:
-        exp_snap = ctx.exposure.enable(expose_provider, wait=True)
+    for prov in expose_providers:
+        exp_snap = ctx.exposure.enable(prov, wait=True)
         if exp_snap.is_active:
-            print(f"Dynamic ({exp_snap.label})    : {exp_snap.mcp_url}", flush=True)
-            print(f"Dynamic Bearer  : {exp_snap.token}", flush=True)
+            print(f"Dynamic ({exp_snap.label}) : {exp_snap.mcp_url}", flush=True)
+            if exp_snap.auth_mode == "header":
+                print(f"Dynamic Bearer  : {exp_snap.token}", flush=True)
         else:
-            print(f"Dynamic ({expose_provider}) failed: {exp_snap.error}", flush=True)
+            print(f"Dynamic ({prov}) failed: {exp_snap.error}", flush=True)
 
     try:
         server.serve_forever()
@@ -438,7 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--expose",
         default=None,
-        help=f"Auto-start a side-by-side dynamic tunnel exposure ({', '.join(list_exposure_providers())})",
+        help=f"Auto-start side-by-side dynamic exposure(s), comma-separated ({', '.join(list_exposure_providers())})",
     )
     p_serve.add_argument("--max-snapshots", type=int, default=200, help="Maximum retained snapshots (default: 200)")
     p_serve.add_argument("--show-paths-on-auth", action="store_true", help="Show absolute host paths on /authorize page")

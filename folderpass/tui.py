@@ -325,10 +325,23 @@ class FolderPassTUI:
         else:
             self._set_status("Clipboard unavailable", tone="warn")
 
-    def _exposure_snapshot(self) -> Any | None:
+    def _exposure_snapshots(self) -> list[Any]:
+        if self._exposure is None:
+            return []
+        try:
+            if hasattr(self._exposure, "snapshots"):
+                return list(self._exposure.snapshots())
+            snap = self._exposure.snapshot()
+            return [snap] if snap is not None else []
+        except Exception:
+            return []
+
+    def _exposure_snapshot(self, provider: str | None = None) -> Any | None:
         if self._exposure is None:
             return None
         try:
+            if provider is not None:
+                return self._exposure.snapshot(provider)
             return self._exposure.snapshot()
         except Exception:
             return None
@@ -336,37 +349,41 @@ class FolderPassTUI:
     def _on_exposure_change(self, snap: Any, reason: str) -> None:
         if reason == "activated" and getattr(snap, "mcp_url", ""):
             ok, _via = self._copy_fn(snap.mcp_url)
+            auth_mode = getattr(snap, "auth_mode", "header")
             with self._lock:
                 if ok:
-                    self._set_status(
-                        f"{snap.label} ready — Copied URL (click Key for Bearer)",
-                        tone="ok",
-                        ttl_sec=5.0,
-                    )
+                    if auth_mode == "path":
+                        msg = f"{snap.label} ready — Copied URL for MCP SuperAssistant"
+                    else:
+                        msg = f"{snap.label} ready — Copied URL (click Key for Bearer)"
+                    self._set_status(msg, tone="ok", ttl_sec=5.0)
                 else:
                     self._set_status(f"{snap.label} ready (clipboard unavailable)", tone="warn", ttl_sec=5.0)
         elif reason == "error":
-            err = str(getattr(snap, "error", "") or "Failed to start tunnel")[:64]
+            err = str(getattr(snap, "error", "") or "Failed to start exposure")[:64]
             with self._lock:
                 self._set_status(f"{snap.label} error: {err}", tone="warn", ttl_sec=6.0)
         elif reason == "revoked":
             with self._lock:
-                self._set_status(f"{snap.label} tunnel revoked", tone="info", ttl_sec=3.0)
+                self._set_status(f"{snap.label} exposure revoked", tone="info", ttl_sec=3.0)
         self._dirty.set()
 
     def _trigger_action(self, action: str) -> None:
-        if action == "copy_url":
+        base_action, _, prov_suffix = action.partition(":")
+        prov = prov_suffix.strip() or None
+
+        if base_action == "copy_url":
             self._confirm_undo = False
             self._copy_secret("url")
-        elif action == "copy_pin":
+        elif base_action == "copy_pin":
             self._confirm_undo = False
             self._copy_secret("pin")
-        elif action == "expose_enable":
+        elif base_action == "expose_enable":
             self._confirm_undo = False
             if self._exposure is None:
                 self._set_status("Dynamic exposure unavailable", tone="warn")
                 return
-            snap = self._exposure_snapshot()
+            snap = self._exposure_snapshot(prov)
             if snap is not None and snap.is_active:
                 ok, _via = self._copy_fn(snap.mcp_url)
                 self._set_status(
@@ -374,12 +391,12 @@ class FolderPassTUI:
                     tone="ok" if ok else "warn",
                 )
             else:
-                lbl = snap.label if snap is not None else "Cloudflare"
-                self._set_status(f"Starting {lbl} quick tunnel…", tone="info", ttl_sec=12.0)
-                self._exposure.enable()
-        elif action == "expose_copy_url":
+                lbl = snap.label if snap is not None else (prov.capitalize() if prov else "Cloudflare")
+                self._set_status(f"Starting {lbl}…", tone="info", ttl_sec=12.0)
+                self._exposure.enable(prov)
+        elif base_action == "expose_copy_url":
             self._confirm_undo = False
-            snap = self._exposure_snapshot()
+            snap = self._exposure_snapshot(prov)
             if snap is not None and snap.is_active:
                 ok, _via = self._copy_fn(snap.mcp_url)
                 self._set_status(
@@ -387,10 +404,10 @@ class FolderPassTUI:
                     tone="ok" if ok else "warn",
                 )
             elif self._exposure is not None:
-                self._trigger_action("expose_enable")
-        elif action == "expose_copy_key":
+                self._trigger_action(f"expose_enable:{prov}" if prov else "expose_enable")
+        elif base_action == "expose_copy_key":
             self._confirm_undo = False
-            snap = self._exposure_snapshot()
+            snap = self._exposure_snapshot(prov)
             if snap is not None and snap.is_active and snap.token:
                 ok, _via = self._copy_fn(snap.token)
                 self._set_status(
@@ -398,21 +415,21 @@ class FolderPassTUI:
                     tone="ok" if ok else "warn",
                 )
             else:
-                self._set_status("No active tunnel key", tone="warn", ttl_sec=2.5)
-        elif action == "expose_rotate":
+                self._set_status("No active exposure key", tone="warn", ttl_sec=2.5)
+        elif base_action == "expose_rotate":
             self._confirm_undo = False
             if self._exposure is None:
                 self._set_status("Dynamic exposure unavailable", tone="warn")
                 return
-            snap = self._exposure_snapshot()
-            lbl = snap.label if snap is not None else "Cloudflare"
+            snap = self._exposure_snapshot(prov)
+            lbl = snap.label if snap is not None else (prov.capitalize() if prov else "Cloudflare")
             self._set_status(f"Rotating {lbl} URL & Key…", tone="info", ttl_sec=12.0)
-            self._exposure.rotate()
-        elif action == "expose_revoke":
+            self._exposure.rotate(prov)
+        elif base_action == "expose_revoke":
             self._confirm_undo = False
             if self._exposure is None:
                 return
-            self._exposure.revoke()
+            self._exposure.revoke(prov)
         elif action == "toggle_select":
             self._confirm_undo = False
             self._select_mode = not self._select_mode
@@ -459,8 +476,8 @@ class FolderPassTUI:
                 except Exception as exc:
                     self._set_status(f"Undo failed: {exc}", tone="warn", ttl_sec=4.0)
 
-    def _build_header_bar(self, width: int, exp: Any | None = None) -> str:
-        """Row 1: Brand + visible click-to-copy URL + masked click-to-copy PIN (+ compact CF trigger when off)."""
+    def _build_header_bar(self, width: int, exps: list[Any] | None = None) -> str:
+        """Row 1: Brand + visible click-to-copy URL + masked PIN + compact triggers for OFF exposures."""
         dot = f"{_GREEN}●{_RESET}{_BG_HEADER}"
         ver_str = f" v{self._version}" if self._version else ""
         brand = f" {dot} {_CYAN}{_BOLD}FolderPass{_RESET}{_BG_HEADER}{_GRAY}{ver_str}{_RESET}{_BG_HEADER}"
@@ -469,26 +486,30 @@ class FolderPassTUI:
         pin_lbl = f" PIN: {mask_pin(self._pin_hint)} "
         pin_len = len(pin_lbl)
 
-        cf_off_lbl = f" +{exp.label} " if (exp is not None and exp.state == "off") else ""
-        cf_off_extra = (1 + len(cf_off_lbl)) if cf_off_lbl else 0
+        off_chips: list[tuple[str, str]] = [
+            (f" +{e.label} ", f"expose_enable:{e.provider}")
+            for e in (exps or [])
+            if e.state == "off"
+        ]
+        off_extra = sum(1 + len(lbl) for lbl, _act in off_chips)
 
         # Show the real URL openly, trimming smoothly only on very narrow terminals.
-        max_url_text = max(12, width - brand_vis - pin_len - cf_off_extra - 7)
+        max_url_text = max(12, width - brand_vis - pin_len - off_extra - 7)
         url_disp = self._mcp_url
         if len(url_disp) > max_url_text:
             url_disp = url_disp[: max_url_text - 1] + "…"
         url_lbl = f" {url_disp} "
         url_len = len(url_lbl)
 
-        right_vis = url_len + 1 + pin_len + cf_off_extra + 1
+        right_vis = url_len + 1 + pin_len + off_extra + 1
         if brand_vis + right_vis + 1 > width:
             brand = f" {dot} {_CYAN}{_BOLD}FP{_RESET}{_BG_HEADER}"
             brand_vis = _visible_len(brand)
-            max_url_text = max(10, width - brand_vis - pin_len - cf_off_extra - 7)
+            max_url_text = max(10, width - brand_vis - pin_len - off_extra - 7)
             url_disp = self._mcp_url if len(self._mcp_url) <= max_url_text else (self._mcp_url[: max_url_text - 1] + "…")
             url_lbl = f" {url_disp} "
             url_len = len(url_lbl)
-            right_vis = url_len + 1 + pin_len + cf_off_extra + 1
+            right_vis = url_len + 1 + pin_len + off_extra + 1
 
         gap = max(1, width - brand_vis - right_vis)
         out = [f"{_BG_HEADER}{brand}{' ' * gap}"]
@@ -510,32 +531,35 @@ class FolderPassTUI:
         out.append(f"{_BG_CHIP}{pin_lbl}{_RESET}{_BG_HEADER}")
         cur_col += pin_len
 
-        if cf_off_lbl:
+        for chip_lbl, chip_act in off_chips:
+            if cur_col + len(chip_lbl) > width:
+                break
             out.append(" ")
             cur_col += 1
             c1_c = cur_col
-            c2_c = cur_col + len(cf_off_lbl) - 1
+            c2_c = cur_col + len(chip_lbl) - 1
             if c2_c <= width:
-                self._action_hitmap.append((1, c1_c, c2_c, "expose_enable"))
-            out.append(f"{_BG_CHIP_CF_OFF}{cf_off_lbl}{_RESET}{_BG_HEADER}")
-            cur_col += len(cf_off_lbl)
+                self._action_hitmap.append((1, c1_c, c2_c, chip_act))
+            out.append(f"{_BG_CHIP_CF_OFF}{chip_lbl}{_RESET}{_BG_HEADER}")
+            cur_col += len(chip_lbl)
 
         rem = max(0, width - (cur_col - 1))
         out.append(f"{_BG_HEADER}{' ' * rem}{_RESET}")
         return _clip_ansi("".join(out), width)
 
-    def _build_exposure_bar(self, width: int, exp: Any) -> str:
-        """Row 2 (conditional): Active/starting/error dynamic tunnel URL + masked Key + Rotate + Revoke."""
+    def _build_exposure_bar(self, width: int, exp: Any, row_num: int = 2) -> str:
+        """Conditional exposure row: Active/starting/error URL (+ masked Key for header auth) + Rotate + Revoke."""
         lbl = exp.label or "Cloudflare"
+        prov = exp.provider
         if exp.state == "starting":
-            left = f" {_YELLOW}◐{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl}{_RESET}{_BG_EXP_BAR} Starting quick tunnel…"
+            left = f" {_YELLOW}◐{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl}{_RESET}{_BG_EXP_BAR} Starting…"
             cancel_lbl = " ✕ Cancel "
             left_vis = _visible_len(left)
             gap = max(1, width - left_vis - len(cancel_lbl) - 1)
             c1 = left_vis + gap + 1
             c2 = c1 + len(cancel_lbl) - 1
             if c2 <= width:
-                self._action_hitmap.append((2, c1, c2, "expose_revoke"))
+                self._action_hitmap.append((row_num, c1, c2, f"expose_revoke:{prov}"))
             rem = max(0, width - c2)
             return _clip_ansi(
                 f"{_BG_EXP_BAR}{left}{' ' * gap}{_BG_CHIP_DANGER}{cancel_lbl}{_RESET}{_BG_EXP_BAR}{' ' * rem}{_RESET}",
@@ -556,11 +580,11 @@ class FolderPassTUI:
             cur = left_vis + gap + 1
             c1_r, c2_r = cur, cur + len(retry_lbl) - 1
             if c2_r <= width:
-                self._action_hitmap.append((2, c1_r, c2_r, "expose_enable"))
+                self._action_hitmap.append((row_num, c1_r, c2_r, f"expose_enable:{prov}"))
             cur = c2_r + 2
             c1_x, c2_x = cur, cur + len(close_lbl) - 1
             if c2_x <= width:
-                self._action_hitmap.append((2, c1_x, c2_x, "expose_revoke"))
+                self._action_hitmap.append((row_num, c1_x, c2_x, f"expose_revoke:{prov}"))
             rem = max(0, width - c2_x)
             return _clip_ansi(
                 f"{_BG_EXP_BAR}{left}{' ' * gap}"
@@ -569,15 +593,16 @@ class FolderPassTUI:
                 width,
             )
 
-        # Active state: ● CF  [ https://<host>/mcp ]  [ Key: •••••••• ]  [ ↻ ]  [ ✕ ]
+        # Active state: header auth shows [ URL ] [ Key: •••••••• ] [ ↻ ] [ ✕ ]; path auth shows [ masked URL ] [ ↻ ] [ ✕ ]
         prefix = f" {_GREEN}●{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl}{_RESET}{_BG_EXP_BAR}"
         prefix_vis = _visible_len(prefix)
+        has_key_chip = getattr(exp, "auth_mode", "header") == "header"
         key_lbl = " Key: •••••••• "
         rot_lbl = " ↻ "
         rev_lbl = " ✕ "
-        controls_len = len(key_lbl) + 1 + len(rot_lbl) + 1 + len(rev_lbl) + 1
+        controls_len = (len(key_lbl) + 1 if has_key_chip else 0) + len(rot_lbl) + 1 + len(rev_lbl) + 1
         max_url = max(14, width - prefix_vis - controls_len - 5)
-        url_disp = exp.mcp_url
+        url_disp = getattr(exp, "display_url", "") or exp.mcp_url
         if len(url_disp) > max_url:
             url_disp = url_disp[: max_url - 1] + "…"
         url_lbl = f" {url_disp} "
@@ -587,19 +612,20 @@ class FolderPassTUI:
         out = [f"{_BG_EXP_BAR}{prefix}{' ' * gap}"]
         cur = prefix_vis + gap + 1
 
-        for chip_lbl, bg_style, act in (
-            (url_lbl, _BG_CHIP_CF_ON, "expose_copy_url"),
-            (key_lbl, _BG_CHIP, "expose_copy_key"),
-            (rot_lbl, _BG_CHIP, "expose_rotate"),
-            (rev_lbl, _BG_CHIP_DANGER, "expose_revoke"),
-        ):
+        chips: list[tuple[str, str, str]] = [(url_lbl, _BG_CHIP_CF_ON, f"expose_copy_url:{prov}")]
+        if has_key_chip:
+            chips.append((key_lbl, _BG_CHIP, f"expose_copy_key:{prov}"))
+        chips.append((rot_lbl, _BG_CHIP, f"expose_rotate:{prov}"))
+        chips.append((rev_lbl, _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
+
+        for idx, (chip_lbl, bg_style, act) in enumerate(chips):
             c1 = cur
             c2 = cur + len(chip_lbl) - 1
             if c2 <= width:
-                self._action_hitmap.append((2, c1, c2, act))
+                self._action_hitmap.append((row_num, c1, c2, act))
             out.append(f"{bg_style}{chip_lbl}{_RESET}{_BG_EXP_BAR}")
             cur = c2 + 1
-            if act != "expose_revoke":
+            if idx < len(chips) - 1:
                 out.append(" ")
                 cur += 1
 
@@ -613,7 +639,7 @@ class FolderPassTUI:
         body_h: int,
         *,
         body_start_row: int = 2,
-        exp: Any | None = None,
+        exps: list[Any] | None = None,
     ) -> list[str]:
         """Minimal empty-state welcome card (shown only when feed is empty, zero repetition)."""
         box_w = min(max(44, width - 6), 64)
@@ -645,54 +671,55 @@ class FolderPassTUI:
         if len(self._workspaces) > 5:
             ws_list += f" +{len(self._workspaces) - 5}"
 
-        expose_row_idx = -1
-        expose_hits: list[tuple[int, int, str]] = []  # (vis_offset_in_content, length, action)
+        expose_hits: list[tuple[int, int, int, str]] = []  # (card_row_idx, vis_off, length, action)
 
-        def _make_expose_row() -> str:
-            assert exp is not None
-            prefix = f"  {_GRAY}Expose{_RESET}{_BG_BANNER}  "
+        def _make_expose_row(exp_item: Any, card_row_idx: int, is_first: bool) -> str:
+            prov = exp_item.provider
+            has_key = getattr(exp_item, "auth_mode", "header") == "header"
+            prefix = f"  {_GRAY}Expose{_RESET}{_BG_BANNER}  " if is_first else "          "
             parts = [prefix]
             vis_off = _visible_len(prefix)
 
-            def _add_chip(text: str, bg: str, action: str) -> None:
+            def _add_chip(text: str, bg: str, act: str) -> None:
                 nonlocal vis_off
                 if vis_off + len(text) <= inner_w - 1:
-                    expose_hits.append((vis_off, len(text), action))
+                    expose_hits.append((card_row_idx, vis_off, len(text), act))
                     parts.append(f"{bg}{text}{_RESET}{_BG_BANNER}")
                     vis_off += len(text)
 
-            if exp.state == "off":
-                st = f"{_GRAY}{exp.label} OFF{_RESET}{_BG_BANNER}  "
+            if exp_item.state == "off":
+                st = f"{_GRAY}{exp_item.label:<10} OFF{_RESET}{_BG_BANNER}  "
                 parts.append(st)
                 vis_off += _visible_len(st)
-                _add_chip(" Enable & Copy ", _BG_CHIP_CF_OFF, "expose_enable")
-            elif exp.state == "starting":
-                st = f"{_YELLOW}Starting {exp.label}…{_RESET}{_BG_BANNER}  "
+                _add_chip(" Enable & Copy ", _BG_CHIP_CF_OFF, f"expose_enable:{prov}")
+            elif exp_item.state == "starting":
+                st = f"{_YELLOW}Starting {exp_item.label}…{_RESET}{_BG_BANNER}  "
                 parts.append(st)
                 vis_off += _visible_len(st)
-                _add_chip(" Cancel ", _BG_CHIP_DANGER, "expose_revoke")
-            elif exp.state == "active":
-                st = f"{_GREEN}{exp.label} ON{_RESET}{_BG_BANNER}  "
+                _add_chip(" Cancel ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")
+            elif exp_item.state == "active":
+                st = f"{_GREEN}{exp_item.label:<10} ON{_RESET}{_BG_BANNER}  "
                 parts.append(st)
                 vis_off += _visible_len(st)
-                _add_chip(" Copy URL ", _BG_CHIP_CF_ON, "expose_copy_url")
+                _add_chip(" Copy URL ", _BG_CHIP_CF_ON, f"expose_copy_url:{prov}")
+                if has_key:
+                    parts.append(" ")
+                    vis_off += 1
+                    _add_chip(" Key ", _BG_CHIP, f"expose_copy_key:{prov}")
                 parts.append(" ")
                 vis_off += 1
-                _add_chip(" Key ", _BG_CHIP, "expose_copy_key")
+                _add_chip(" ↻ ", _BG_CHIP, f"expose_rotate:{prov}")
                 parts.append(" ")
                 vis_off += 1
-                _add_chip(" ↻ ", _BG_CHIP, "expose_rotate")
-                parts.append(" ")
-                vis_off += 1
-                _add_chip(" ✕ ", _BG_CHIP_DANGER, "expose_revoke")
+                _add_chip(" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")
             else:
-                st = f"{_RED}{exp.label} ERR{_RESET}{_BG_BANNER}  "
+                st = f"{_RED}{exp_item.label:<10} ERR{_RESET}{_BG_BANNER}  "
                 parts.append(st)
                 vis_off += _visible_len(st)
-                _add_chip(" Retry ", _BG_CHIP, "expose_enable")
+                _add_chip(" Retry ", _BG_CHIP, f"expose_enable:{prov}")
                 parts.append(" ")
                 vis_off += 1
-                _add_chip(" Dismiss ", _BG_CHIP_DANGER, "expose_revoke")
+                _add_chip(" Dismiss ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")
 
             return _row("".join(parts))
 
@@ -703,9 +730,9 @@ class FolderPassTUI:
             _row(f"  {_GRAY}Mode{_RESET}{_BG_BANNER}    {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  {_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}"),
             _row(f"  {_GRAY}Mounts{_RESET}{_BG_BANNER}  {_WHITE}{len(self._workspaces)}{_RESET}{_BG_BANNER} {_GRAY}({ws_list or 'none'}){_RESET}{_BG_BANNER}"),
         ]
-        if exp is not None:
-            expose_row_idx = len(card)
-            card.append(_make_expose_row())
+        for idx_e, exp_item in enumerate(exps or []):
+            card_row_idx = len(card)
+            card.append(_make_expose_row(exp_item, card_row_idx, is_first=(idx_e == 0)))
         card.extend(
             [
                 sep,
@@ -715,14 +742,13 @@ class FolderPassTUI:
         )
 
         top_pad = max(0, (body_h - len(card)) // 3) if body_h > len(card) else 0
-        if expose_row_idx >= 0 and expose_hits:
-            screen_row = body_start_row + top_pad + expose_row_idx
+        for card_row_idx, vis_off, seg_len, act in expose_hits:
+            screen_row = body_start_row + top_pad + card_row_idx
             if screen_row < body_start_row + body_h:
-                for vis_off, seg_len, action in expose_hits:
-                    c1 = pad_left + 2 + vis_off
-                    c2 = c1 + seg_len - 1
-                    if c2 <= width:
-                        self._action_hitmap.append((screen_row, c1, c2, action))
+                c1 = pad_left + 2 + vis_off
+                c2 = c1 + seg_len - 1
+                if c2 <= width:
+                    self._action_hitmap.append((screen_row, c1, c2, act))
 
         if top_pad > 0:
             return [""] * top_pad + card
@@ -888,9 +914,9 @@ class FolderPassTUI:
         """Render the complete TUI frame into a string (used by live loop and unit tests)."""
         width = max(50, width)
         height = max(10, height)
-        exp = self._exposure_snapshot()
-        has_exp_bar = exp is not None and exp.state in ("starting", "active", "error")
-        header_rows = 2 if has_exp_bar else 1
+        exps = self._exposure_snapshots()
+        active_bars = [e for e in exps if e.state in ("starting", "active", "error")]
+        header_rows = 1 + len(active_bars)
         body_start_row = header_rows + 1
         body_h = max(1, height - header_rows - 1)
 
@@ -899,12 +925,12 @@ class FolderPassTUI:
         self._jump_pill_hit = None
 
         out: list[str] = ["\033[H"]
-        out.append(f"{self._build_header_bar(width, exp)}\033[K\r\n")
-        if has_exp_bar:
-            out.append(f"{self._build_exposure_bar(width, exp)}\033[K\r\n")
+        out.append(f"{self._build_header_bar(width, exps)}\033[K\r\n")
+        for idx_bar, exp_bar in enumerate(active_bars):
+            out.append(f"{self._build_exposure_bar(width, exp_bar, row_num=2 + idx_bar)}\033[K\r\n")
 
         if self._showing_banner():
-            banner_rows = self._build_banner_lines(width, body_h, body_start_row=body_start_row, exp=exp)
+            banner_rows = self._build_banner_lines(width, body_h, body_start_row=body_start_row, exps=exps)
             for i in range(body_h):
                 if i < len(banner_rows):
                     safe_line = _clip_ansi(banner_rows[i], width)
@@ -1060,14 +1086,16 @@ class FolderPassTUI:
             if self._exposure is not None:
                 key_map.update(
                     {
-                        "e": "expose_enable",
-                        "E": "expose_enable",
-                        "k": "expose_copy_key",
-                        "K": "expose_copy_key",
-                        "r": "expose_rotate",
-                        "R": "expose_rotate",
-                        "x": "expose_revoke",
-                        "X": "expose_revoke",
+                        "e": "expose_enable:cloudflare",
+                        "E": "expose_enable:cloudflare",
+                        "k": "expose_copy_key:cloudflare",
+                        "K": "expose_copy_key:cloudflare",
+                        "r": "expose_rotate:cloudflare",
+                        "R": "expose_rotate:cloudflare",
+                        "x": "expose_revoke:cloudflare",
+                        "X": "expose_revoke:cloudflare",
+                        "l": "expose_enable:local",
+                        "L": "expose_enable:local",
                     }
                 )
             action = key_map.get(ch)

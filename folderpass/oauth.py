@@ -336,33 +336,55 @@ class OAuthStore:
                 "scope": scope,
             }, ""
 
-    def mint_ephemeral_token(self, *, allowed_host: str = "", label: str = "exposure") -> str:
-        """Mint a 256-bit RAM-only Bearer token optionally bound to a single ingress hostname."""
-        token = "fp_exp_" + secrets.token_urlsafe(32)
+    def mint_ephemeral_token(
+        self,
+        *,
+        allowed_host: str = "",
+        label: str = "exposure",
+        mode: str = "bearer",
+    ) -> str:
+        """Mint a 256-bit RAM-only token isolated by mode ('bearer' or 'local_path')."""
+        norm_mode = "local_path" if mode == "local_path" else "bearer"
+        prefix = "fp_loc_" if norm_mode == "local_path" else "fp_exp_"
+        token = prefix + secrets.token_urlsafe(32)
         with self._lock:
             self._ephemeral_tokens[token] = {
                 "allowed_host": normalize_host(allowed_host),
                 "label": str(label or "exposure"),
+                "mode": norm_mode,
                 "created_at": self._now(),
             }
         return token
 
     def revoke_ephemeral_token(self, token: str) -> bool:
-        """Immediately revoke an in-memory ephemeral Bearer token."""
+        """Immediately revoke an in-memory ephemeral token."""
         if not token:
             return False
         with self._lock:
             return self._ephemeral_tokens.pop(token, None) is not None
 
     def revoke_all_ephemeral_tokens(self) -> int:
-        """Immediately revoke every in-memory ephemeral Bearer token."""
+        """Immediately revoke every in-memory ephemeral token."""
         with self._lock:
             count = len(self._ephemeral_tokens)
             self._ephemeral_tokens.clear()
             return count
 
+    def is_valid_local_token(self, token: str) -> bool:
+        """Check whether a loopback path token matches an active 'local_path' ephemeral token."""
+        candidate_in = str(token or "").strip()
+        if not candidate_in:
+            return False
+        with self._lock:
+            for candidate, meta in self._ephemeral_tokens.items():
+                if meta.get("mode") != "local_path":
+                    continue
+                if secrets.compare_digest(candidate_in, candidate):
+                    return True
+            return False
+
     def is_valid_bearer(self, auth_header: str, *, request_host: str = "") -> bool:
-        """Check whether an HTTP Authorization header carries an active OAuth or host-bound ephemeral token."""
+        """Check whether an HTTP Authorization header carries an active OAuth or host-bound bearer token."""
         if not auth_header:
             return False
         parts = auth_header.strip().split(None, 1)
@@ -384,6 +406,8 @@ class OAuthStore:
                 return True
 
             for candidate, meta in self._ephemeral_tokens.items():
+                if meta.get("mode", "bearer") != "bearer":
+                    continue
                 if secrets.compare_digest(token, candidate):
                     allowed = str(meta.get("allowed_host") or "")
                     if allowed and norm_req_host != allowed:
