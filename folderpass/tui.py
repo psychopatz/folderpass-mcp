@@ -54,6 +54,8 @@ _BG_EXP_BAR = "\033[48;2;20;32;42m\033[38;5;252m"
 _BG_HEALTH = "\033[48;2;20;26;36m\033[38;5;252m"
 _BG_FOOTER = "\033[48;2;22;26;34m\033[38;5;250m"
 _BG_SELECT_BAR = "\033[48;2;118;76;14m\033[38;5;231m\033[1m"
+_BG_QUIT_BAR = "\033[48;2;128;38;38m\033[38;5;231m\033[1m"
+_QUIT_CONFIRM_SEC = 3.0
 _BG_STICKY = "\033[48;2;36;40;56m"
 _BG_PILL = "\033[48;2;45;95;165m\033[38;5;231m\033[1m"
 _BG_CHIP = "\033[48;2;40;48;66m\033[38;5;253m"
@@ -246,6 +248,9 @@ class FolderPassTUI:
         public_url: str,
         pin_hint: str,
         workspaces: list[str],
+        workspace_modes: dict[str, str] | None = None,
+        workspace_missing: list[str] | None = None,
+        mcp_statuses_callback: Callable[[], list[dict[str, Any]]] | None = None,
         undo_callback: Any | None = None,
         version: str = "",
         safe_mode: bool = True,
@@ -260,6 +265,9 @@ class FolderPassTUI:
         self._mcp_url = f"{self._public_url}/mcp" if self._public_url else "/mcp"
         self._pin_hint = str(pin_hint or "")
         self._workspaces = list(workspaces or [])
+        self._workspace_modes = {str(k): str(v) for k, v in (workspace_modes or {}).items()}
+        self._workspace_missing = {str(k) for k in (workspace_missing or ())}
+        self._mcp_statuses_cb = mcp_statuses_callback
         self._undo_callback = undo_callback
         self._version = str(version or "")
         self._safe_mode = bool(safe_mode)
@@ -276,7 +284,11 @@ class FolderPassTUI:
         self._hide_noise = True
         self._show_health = False
         self._show_banner = False
+        self._hub_detail = ""  # "" | "mounts" | "mcps"
+        self._hub_detail_scroll = 0
         self._confirm_undo = False
+        self._confirm_quit_until = 0.0
+        self._confirm_quit_key = "Ctrl+C"
         self._select_mode = False
         self._dirty = threading.Event()
         self._stop = threading.Event()
@@ -545,8 +557,22 @@ class FolderPassTUI:
                 self._show_health = not self._show_health
                 if self._show_health:
                     self._show_banner = False
+        elif action == "open_hub_mounts":
+            self._confirm_undo = False
+            self._hub_detail = "mounts"
+            self._hub_detail_scroll = 0
+        elif action == "open_hub_mcps":
+            self._confirm_undo = False
+            self._hub_detail = "mcps"
+            self._hub_detail_scroll = 0
+        elif action == "close_hub_detail":
+            self._confirm_undo = False
+            self._hub_detail = ""
+            self._hub_detail_scroll = 0
         elif action == "toggle_banner":
             self._confirm_undo = False
+            self._hub_detail = ""
+            self._hub_detail_scroll = 0
             if self._visible_event_count() == 0:
                 self._show_banner = False
                 self._set_status("Banner active (no log events yet)", tone="info", ttl_sec=2.0)
@@ -586,6 +612,8 @@ class FolderPassTUI:
             self._events.clear()
             self._scroll_from_bottom = 0
             self._show_banner = False
+            self._hub_detail = ""
+            self._hub_detail_scroll = 0
             self._confirm_undo = False
             self._set_status("Cleared", tone="info", ttl_sec=2.0)
         elif action == "undo":
@@ -627,7 +655,7 @@ class FolderPassTUI:
         for e in active_exps:
             active_labels.append((e.label, e.state))
 
-        toggle_chip = " ▴ Hub " if showing else " ▾ Hub "
+        toggle_chip = (" ▴ " if showing else " ▾ ") if width < 32 else (" ▴ Hub " if showing else " ▾ Hub ")
         summary_parts: list[str] = []
         for idx, (lbl, st) in enumerate(active_labels):
             scol = _GREEN if st == "active" else _YELLOW
@@ -679,6 +707,23 @@ class FolderPassTUI:
         out.append(f"{_BG_HEADER}{' ' * rem}{_RESET}")
         return _clip_ansi("".join(out), width)
 
+    def _active_tunnel_count(self, exps: list[Any] | None = None) -> int:
+        exp_list = list(exps if exps is not None else self._exposure_snapshots())
+        active_exps = [e for e in exp_list if getattr(e, "state", "") in ("active", "starting")]
+        has_ngrok = any(getattr(e, "provider", "") == "ngrok" for e in active_exps)
+        count = len(active_exps)
+        if self._public_url and not has_ngrok:
+            count += 1
+        return count
+
+    def _get_mcp_statuses(self) -> list[dict[str, Any]]:
+        if self._mcp_statuses_cb is None:
+            return []
+        try:
+            return list(self._mcp_statuses_cb() or [])
+        except Exception:
+            return []
+
     def _build_banner_lines(
         self,
         width: int,
@@ -687,9 +732,10 @@ class FolderPassTUI:
         body_start_row: int = 2,
         exps: list[Any] | None = None,
     ) -> list[str]:
-        """Unified Swiss-Army-Knife Banner Overlay: PIN, full endpoint URLs, icon actions, and ★ autorun."""
-        box_w = min(max(52, width - 4), 92)
-        inner_w = box_w - 2
+        """Responsive Hub Banner: adapts to any terminal size, dynamically bounds Mounts & MCPs, and supports full scrollable detail view."""
+        margin = 4 if width >= 60 else (2 if width >= 28 else 0)
+        box_w = min(max(12, width - margin), 96)
+        inner_w = max(10, box_w - 2)
         pad_left = max(0, (width - box_w) // 2)
         indent = " " * pad_left
         has_logs = self._visible_event_count() > 0
@@ -703,53 +749,316 @@ class FolderPassTUI:
         top = f"{indent}{_CYAN}╭{'─' * inner_w}╮{_RESET}"
         sep = f"{indent}{_BORDER}├{'─' * inner_w}┤{_RESET}"
         bot = f"{indent}{_CYAN}╰{'─' * inner_w}╯{_RESET}"
-
-        mode_txt = (
-            f"{_GREEN}SAFE{_RESET}{_BG_BANNER}"
-            if self._safe_mode
-            else f"{_YELLOW}FULL{_RESET}{_BG_BANNER}"
-        )
-        sudo_txt = (
-            f"{_RED}ON{_RESET}{_BG_BANNER}"
-            if self._allow_sudo
-            else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
-        )
-        ws_list = ", ".join(self._workspaces[:5])
-        if len(self._workspaces) > 5:
-            ws_list += f" +{len(self._workspaces) - 5}"
-
         banner_hits: list[tuple[int, int, int, str]] = []  # (card_row_idx, vis_off, length, action)
 
+        def _register_card_hits(card_len: int, top_pad: int) -> None:
+            for card_row_idx, vis_off, seg_len, act in banner_hits:
+                if card_row_idx >= card_len:
+                    continue
+                screen_row = body_start_row + top_pad + card_row_idx
+                if screen_row < body_start_row + body_h:
+                    c1 = pad_left + 2 + vis_off
+                    c2 = c1 + seg_len - 1
+                    if c1 >= 1 and c2 <= width:
+                        self._action_hitmap.append((screen_row, c1, c2, act))
+
+        mount_entries: list[tuple[str, str]] = []
+        for alias in self._workspaces:
+            mode_val = self._workspace_modes.get(alias, "").lower()
+            if alias in self._workspace_missing:
+                mount_entries.append((f"{_RED}!{alias}{_RESET}{_BG_BANNER}", f"!{alias} (missing)"))
+            elif mode_val == "ro":
+                mount_entries.append((f"{_WHITE}{alias}{_RESET}{_BG_BANNER}{_GRAY}[ro]{_RESET}{_BG_BANNER}", f"{alias}  [ro]"))
+            else:
+                detail_mode = f"  [{mode_val}]" if mode_val else ""
+                mount_entries.append((f"{_WHITE}{alias}{_RESET}{_BG_BANNER}", f"{alias}{detail_mode}"))
+
+        mcp_statuses = self._get_mcp_statuses()
+        mcp_entries: list[tuple[str, str]] = []
+        for st in mcp_statuses:
+            name = str(st.get("name") or "").strip()
+            if not name:
+                continue
+            is_running = bool(st.get("running", False))
+            dot_m = f"{_GREEN}●{_RESET}{_BG_BANNER}" if is_running else f"{_GRAY}○{_RESET}{_BG_BANNER}"
+            tool_cnt = st.get("tool_count")
+            cnt_txt = f" {_GRAY}({tool_cnt}){_RESET}{_BG_BANNER}" if isinstance(tool_cnt, int) else ""
+            compact_txt = f"{dot_m} {_WHITE if is_running else _GRAY}{name}{_RESET}{_BG_BANNER}{cnt_txt}"
+            state_txt = "running" if is_running else "idle"
+            tools_detail = f" · {tool_cnt} tools" if isinstance(tool_cnt, int) else ""
+            detail_txt = f"{dot_m} {_WHITE if is_running else _GRAY}{name}{_RESET}{_BG_BANNER}  {_GRAY}{state_txt}{tools_detail}{_RESET}{_BG_BANNER}"
+            mcp_entries.append((compact_txt, detail_txt))
+
+        # Scrollable full detail view for Mounts or MCPs (supports hundreds of entries cleanly)
+        if self._hub_detail in ("mounts", "mcps"):
+            is_mounts = self._hub_detail == "mounts"
+            entries = mount_entries if is_mounts else mcp_entries
+            section_title = f"MOUNTS ({len(entries)})" if is_mounts else f"MCP SERVERS ({len(entries)})"
+            card: list[str] = [top]
+            back_lbl = " ← " if inner_w < 34 else " ← Back "
+            t_raw = f"  {_CYAN}{_BOLD}{section_title}{_RESET}{_BG_BANNER}"
+            max_t = max(4, inner_w - len(back_lbl) - 2)
+            t_clip = _clip_ansi(t_raw, max_t)
+            t_vis = _visible_len(t_clip)
+            gap = max(1, inner_w - t_vis - len(back_lbl) - 1)
+            banner_hits.append((len(card), t_vis + gap, len(back_lbl), "close_hub_detail"))
+            card.append(_row(f"{t_clip}{' ' * gap}{_BG_CHIP}{back_lbl}{_RESET}{_BG_BANNER}"))
+            card.append(sep)
+
+            list_h = max(1, body_h - 6)
+            total_items = len(entries)
+            max_scroll = max(0, total_items - list_h)
+            if self._hub_detail_scroll > max_scroll:
+                self._hub_detail_scroll = max_scroll
+            if self._hub_detail_scroll < 0:
+                self._hub_detail_scroll = 0
+            start_i = self._hub_detail_scroll
+            end_i = min(total_items, start_i + list_h)
+            if total_items == 0:
+                card.append(_row(f"  {_GRAY}none{_RESET}{_BG_BANNER}"))
+            else:
+                for idx in range(start_i, end_i):
+                    item_line = entries[idx][1]
+                    if is_mounts:
+                        plain_d = _strip_ansi(item_line)
+                        if plain_d.startswith("!"):
+                            styled_d = f"  {_RED}●{_RESET}{_BG_BANNER} {_RED}{plain_d}{_RESET}{_BG_BANNER}"
+                        elif "[ro]" in plain_d:
+                            styled_d = f"  {_CYAN}●{_RESET}{_BG_BANNER} {_WHITE}{plain_d}{_RESET}{_BG_BANNER}"
+                        else:
+                            styled_d = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_WHITE}{plain_d}{_RESET}{_BG_BANNER}"
+                    else:
+                        styled_d = f"  {item_line}"
+                    card.append(_row(styled_d))
+
+            if body_h >= 6:
+                card.append(sep)
+                if total_items > list_h:
+                    range_txt = f"{start_i + 1}-{end_i} of {total_items}"
+                    hint_txt = f"  {_GRAY}{range_txt} · ↑↓/wheel · Esc back{_RESET}{_BG_BANNER}" if inner_w >= 38 else f"  {_GRAY}{range_txt} · Esc{_RESET}{_BG_BANNER}"
+                else:
+                    hint_txt = f"  {_GRAY}{total_items} total · Esc or ← Back{_RESET}{_BG_BANNER}" if inner_w >= 32 else f"  {_GRAY}Esc back{_RESET}{_BG_BANNER}"
+                card.append(_row(hint_txt))
+            card.append(bot)
+            top_pad = max(0, (body_h - len(card)) // 3) if body_h > len(card) else 0
+            _register_card_hits(len(card), top_pad)
+            return ([""] * top_pad + card) if top_pad > 0 else card
+
+        compact_col = inner_w < 46
+        col_w = 0 if compact_col else max(11, len(f"Mounts ({len(mount_entries)})"), len(f"MCPs ({len(mcp_entries)})") if mcp_entries else 0)
+
+        def _pack_labeled_items(
+            label_text: str,
+            items: list[str],
+            *,
+            card_row_idx: int,
+            max_lines: int,
+            detail_action: str,
+            sep_str: str = " · ",
+        ) -> list[str]:
+            """Pack styled items neatly within `max_lines` and fold overflow into clickable `+N more`."""
+            if max_lines <= 0:
+                return []
+            sep_vis = _visible_len(sep_str)
+            sep_styled = f"{_GRAY}{sep_str}{_RESET}{_BG_BANNER}"
+            if compact_col:
+                lead_plain = f"  {label_text}: "
+                lead_vis = len(lead_plain)
+                banner_hits.append((card_row_idx, 2, len(label_text), detail_action))
+                avail_first = max(4, inner_w - lead_vis - 1)
+                if not items:
+                    return [_row(f"  {_GRAY}{label_text}:{_RESET}{_BG_BANNER} {_GRAY}none{_RESET}{_BG_BANNER}")]
+                first_parts: list[str] = []
+                cur_v = 0
+                shown = 0
+                for idx, raw_item in enumerate(items):
+                    iv = _visible_len(raw_item)
+                    rem_after = len(items) - (idx + 1)
+                    more_txt = f" +{rem_after}" if rem_after > 0 else ""
+                    add_v = iv + (sep_vis if first_parts else 0)
+                    if first_parts and cur_v + add_v + len(more_txt) > avail_first:
+                        break
+                    if not first_parts and iv + len(more_txt) > avail_first:
+                        first_parts.append(_clip_ansi(raw_item, max(1, avail_first - len(more_txt))))
+                        cur_v = _visible_len(first_parts[0])
+                        shown += 1
+                        break
+                    first_parts.append(raw_item)
+                    cur_v += add_v
+                    shown += 1
+                rem_n = len(items) - shown
+                line = f"  {_GRAY}{label_text}:{_RESET}{_BG_BANNER} " + sep_styled.join(first_parts)
+                if rem_n > 0:
+                    more_chip = f"+{rem_n}"
+                    off_m = lead_vis + cur_v + 1
+                    banner_hits.append((card_row_idx, off_m, len(more_chip), detail_action))
+                    line += f" {_CYAN}{more_chip}{_RESET}{_BG_BANNER}"
+                return [_row(line)]
+
+            prefix = f"  {_GRAY}{label_text:<{col_w}}{_RESET}{_BG_BANNER} "
+            prefix_vis = 2 + col_w + 1
+            cont_prefix = " " * prefix_vis
+            avail = max(10, inner_w - prefix_vis - 2)
+            if not items:
+                return [_row(f"{prefix}{_GRAY}none{_RESET}{_BG_BANNER}")]
+
+            banner_hits.append((card_row_idx, 2, len(label_text), detail_action))
+            lines_out: list[str] = []
+            cur_parts: list[str] = []
+            cur_vis = 0
+            idx = 0
+            total_n = len(items)
+            while idx < total_n and len(lines_out) < max_lines:
+                is_last_line = len(lines_out) == max_lines - 1
+                raw_item = items[idx]
+                item_vis = _visible_len(raw_item)
+                rem_after = total_n - (idx + 1)
+                more_lbl = f" +{rem_after} more" if (is_last_line and rem_after > 0) else ""
+                add_vis = item_vis + (sep_vis if cur_parts else 0)
+
+                if cur_parts and cur_vis + add_vis + len(more_lbl) > avail:
+                    if is_last_line:
+                        rem_now = total_n - idx
+                        chip_txt = f"+{rem_now} more"
+                        chip_sep = "  " if cur_vis + 2 + len(chip_txt) <= avail else " "
+                        line_str = (prefix if not lines_out else cont_prefix) + sep_styled.join(cur_parts) + f"{chip_sep}{_CYAN}{chip_txt}{_RESET}{_BG_BANNER}"
+                        off_m = prefix_vis + cur_vis + len(chip_sep)
+                        banner_hits.append((card_row_idx + len(lines_out), off_m, len(chip_txt), detail_action))
+                        lines_out.append(_row(line_str))
+                        cur_parts = []
+                        idx = total_n
+                        break
+                    lines_out.append(_row((prefix if not lines_out else cont_prefix) + sep_styled.join(cur_parts)))
+                    cur_parts = []
+                    cur_vis = 0
+                    continue
+
+                if not cur_parts and item_vis + len(more_lbl) > avail:
+                    clipped_item = _clip_ansi(raw_item, max(3, avail - len(more_lbl)))
+                    cur_parts = [clipped_item]
+                    cur_vis = _visible_len(clipped_item)
+                    idx += 1
+                    if is_last_line:
+                        rem_now = total_n - idx
+                        if rem_now > 0:
+                            chip_txt = f"+{rem_now} more"
+                            line_str = (prefix if not lines_out else cont_prefix) + cur_parts[0] + f" {_CYAN}{chip_txt}{_RESET}{_BG_BANNER}"
+                            off_m = prefix_vis + cur_vis + 1
+                            banner_hits.append((card_row_idx + len(lines_out), off_m, len(chip_txt), detail_action))
+                            lines_out.append(_row(line_str))
+                            cur_parts = []
+                            idx = total_n
+                            break
+                    continue
+
+                cur_parts.append(raw_item)
+                cur_vis += add_vis
+                idx += 1
+
+            if cur_parts and idx == total_n:
+                lines_out.append(_row((prefix if not lines_out else cont_prefix) + sep_styled.join(cur_parts)))
+            elif cur_parts:
+                rem_now = total_n - idx
+                line_str = (prefix if not lines_out else cont_prefix) + sep_styled.join(cur_parts)
+                if rem_now > 0:
+                    chip_txt = f"+{rem_now} more"
+                    off_m = prefix_vis + cur_vis + 1
+                    banner_hits.append((card_row_idx + len(lines_out), off_m, len(chip_txt), detail_action))
+                    line_str += f" {_CYAN}{chip_txt}{_RESET}{_BG_BANNER}"
+                lines_out.append(_row(line_str))
+            return lines_out
+
+        def _estimate_lines(items: list[str], *, sep_str: str = " · ") -> int:
+            if not items:
+                return 1
+            if compact_col:
+                return 1
+            avail = max(10, inner_w - (2 + col_w + 1) - 2)
+            sep_v = _visible_len(sep_str)
+            lines = 1
+            cur_v = 0
+            for raw_item in items:
+                iv = _visible_len(raw_item)
+                add_v = iv + (sep_v if cur_v > 0 else 0)
+                if cur_v > 0 and cur_v + add_v > avail:
+                    lines += 1
+                    cur_v = iv
+                else:
+                    cur_v += add_v
+            return lines
+
+        mode_txt = f"{_GREEN}SAFE{_RESET}{_BG_BANNER}" if self._safe_mode else f"{_YELLOW}FULL{_RESET}{_BG_BANNER}"
+        sudo_txt = f"{_RED}ON{_RESET}{_BG_BANNER}" if self._allow_sudo else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+        shield_txt = f"{_GREEN}ON{_RESET}{_BG_BANNER}" if self._redact_secrets else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+        snap_txt = f"{_GREEN}ON{_RESET}{_BG_BANNER}" if self._enable_snapshots else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+
+        mode_full = (
+            f"  {_GRAY}{'Mode':<{col_w}}{_RESET}{_BG_BANNER} {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+            f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+            f"{_GRAY}Shield{_RESET}{_BG_BANNER} {shield_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+            f"{_GRAY}Snapshots{_RESET}{_BG_BANNER} {snap_txt}"
+        )
+        mode_mid = (
+            f"  {_GRAY}{'Mode':<{col_w}}{_RESET}{_BG_BANNER} {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+            f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
+            f"{_GRAY}Shield{_RESET}{_BG_BANNER} {shield_txt}"
+        )
+        mode_short = f"  {mode_txt} {_GRAY}•{_RESET}{_BG_BANNER} Sudo {sudo_txt}" if inner_w >= 20 else f" {mode_txt}"
+        if not compact_col and _visible_len(mode_full) <= inner_w - 2:
+            mode_line = mode_full
+        elif not compact_col and _visible_len(mode_mid) <= inner_w - 2:
+            mode_line = mode_mid
+        else:
+            mode_line = mode_short
+
         def _make_title_row(card_row_idx: int) -> str:
-            title = f"  {_CYAN}{_BOLD}F O L D E R P A S S   M C P{_RESET}{_BG_BANNER}"
+            title_text = "F O L D E R P A S S   M C P" if inner_w >= 34 else "FolderPass MCP"
+            title = f"  {_CYAN}{_BOLD}{title_text}{_RESET}{_BG_BANNER}"
             if not has_logs:
                 return _row(title)
             close_lbl = " ✕ "
-            t_vis = _visible_len(title)
+            t_clip = _clip_ansi(title, max(4, inner_w - len(close_lbl) - 2))
+            t_vis = _visible_len(t_clip)
             gap = max(1, inner_w - t_vis - len(close_lbl) - 1)
             banner_hits.append((card_row_idx, t_vis + gap, len(close_lbl), "toggle_banner"))
-            return _row(f"{title}{' ' * gap}{_BG_CHIP}{close_lbl}{_RESET}{_BG_BANNER}")
+            return _row(f"{t_clip}{' ' * gap}{_BG_CHIP}{close_lbl}{_RESET}{_BG_BANNER}")
 
         def _make_pin_row(card_row_idx: int) -> str:
-            prefix = f"  {_GRAY}Auth PIN{_RESET}{_BG_BANNER}  "
+            if compact_col:
+                prefix = f"  {_GRAY}PIN{_RESET}{_BG_BANNER} "
+                pin_chip = f" {mask_pin(self._pin_hint)} "
+                vis_off = _visible_len(prefix)
+                if vis_off + len(pin_chip) <= inner_w - 1:
+                    banner_hits.append((card_row_idx, vis_off, len(pin_chip), "copy_pin"))
+                hint = f" {_GRAY}[p]{_RESET}{_BG_BANNER}" if inner_w >= 24 else ""
+                return _row(f"{prefix}{_BG_CHIP}{pin_chip}{_RESET}{_BG_BANNER}{hint}")
+            prefix = f"  {_GRAY}{'Auth PIN':<{col_w}}{_RESET}{_BG_BANNER} "
             pin_chip = f" {mask_pin(self._pin_hint)} "
             vis_off = _visible_len(prefix)
             banner_hits.append((card_row_idx, vis_off, len(pin_chip), "copy_pin"))
-            hint = f"  {_GRAY}(click or [p] to copy){_RESET}{_BG_BANNER}"
+            hint_full = f"  {_GRAY}(click or [p] to copy){_RESET}{_BG_BANNER}"
+            hint_short = f"  {_GRAY}[p] copy{_RESET}{_BG_BANNER}"
+            hint = hint_full if vis_off + len(pin_chip) + _visible_len(hint_full) <= inner_w - 1 else (
+                hint_short if vis_off + len(pin_chip) + _visible_len(hint_short) <= inner_w - 1 else ""
+            )
             return _row(f"{prefix}{_BG_CHIP}{pin_chip}{_RESET}{_BG_BANNER}{hint}")
 
         def _make_external_row(card_row_idx: int) -> str:
             lbl = "ngrok" if "ngrok" in self._public_url.lower() else "Tunnel"
-            prefix = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_BOLD}{lbl:<10}{_RESET}{_BG_BANNER} "
+            if inner_w < 38:
+                prefix = f"  {_GREEN}●{_RESET}{_BG_BANNER} {lbl} "
+            else:
+                prefix = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_BOLD}{lbl:<10}{_RESET}{_BG_BANNER} "
             p_vis = _visible_len(prefix)
-            max_url = max(16, inner_w - p_vis - 4)
+            max_url = max(6, inner_w - p_vis - 4)
             url_disp = self._mcp_url
             if len(url_disp) > max_url and url_disp.startswith("https://"):
                 url_disp = url_disp[len("https://") :]
             if len(url_disp) > max_url:
-                url_disp = url_disp[: max_url - 1] + "…"
+                url_disp = url_disp[: max(1, max_url - 1)] + "…"
             url_chip = f" {url_disp} "
-            banner_hits.append((card_row_idx, p_vis, len(url_chip), "copy_url"))
+            if p_vis + len(url_chip) <= inner_w - 1:
+                banner_hits.append((card_row_idx, p_vis, len(url_chip), "copy_url"))
             return _row(f"{prefix}{_BG_CHIP_URL}{url_chip}{_RESET}{_BG_BANNER}")
 
         def _make_endpoint_row(exp_item: Any, card_row_idx: int) -> str:
@@ -758,9 +1067,11 @@ class FolderPassTUI:
             has_key = auth_mode == "header"
             has_rot = bool(getattr(exp_item, "supports_rotate", True))
             is_auto = bool(getattr(exp_item, "autorun", False))
+            tight = inner_w < 54
+            ultra = inner_w < 34
 
-            parts: list[str] = ["  "]
-            vis_off = 2
+            parts: list[str] = [" " if tight else "  "]
+            vis_off = 1 if tight else 2
 
             def _add_chip(text: str, bg: str, act: str) -> None:
                 nonlocal vis_off
@@ -769,10 +1080,24 @@ class FolderPassTUI:
                     parts.append(f"{bg}{text}{_RESET}{_BG_BANNER}")
                     vis_off += len(text)
 
-            # Startup autorun star icon
-            _add_chip(" ★ " if is_auto else " ☆ ", _BG_CHIP_AUTO_ON if is_auto else _BG_CHIP_AUTO_OFF, f"expose_autorun:{prov}")
-            parts.append(" ")
-            vis_off += 1
+            def _append_tail(tail_chips: list[tuple[str, str, str]]) -> None:
+                nonlocal vis_off
+                sep_chip = "" if ultra else " "
+                t_len = sum(len(t[0]) for t in tail_chips) + (len(sep_chip) * max(0, len(tail_chips) - 1))
+                gap = max(1, inner_w - vis_off - t_len - 1)
+                parts.append(" " * gap)
+                vis_off += gap
+                for idx_t, (t_lbl, t_bg, t_act) in enumerate(tail_chips):
+                    _add_chip(t_lbl, t_bg, t_act)
+                    if idx_t < len(tail_chips) - 1 and sep_chip:
+                        parts.append(sep_chip)
+                        vis_off += len(sep_chip)
+
+            if not ultra:
+                star_lbl = ("★" if is_auto else "☆") if tight else (" ★ " if is_auto else " ☆ ")
+                _add_chip(star_lbl, _BG_CHIP_AUTO_ON if is_auto else _BG_CHIP_AUTO_OFF, f"expose_autorun:{prov}")
+                parts.append(" ")
+                vis_off += 1
 
             if exp_item.state == "active":
                 dot_c, dot_ch = _GREEN, "●"
@@ -783,109 +1108,160 @@ class FolderPassTUI:
             else:
                 dot_c, dot_ch = _GRAY, "○"
 
-            lbl_str = f"{dot_c}{dot_ch}{_RESET}{_BG_BANNER} {_BOLD if exp_item.state == 'active' else _GRAY}{exp_item.label:<10}{_RESET}{_BG_BANNER} "
+            lbl_txt = exp_item.label
+            if ultra:
+                lbl_txt = {"cloudflare": "CF", "local": "LAN", "ngrok": "ng"}.get(prov, lbl_txt[:3])
+                lbl_str = f"{dot_c}{dot_ch}{_RESET}{_BG_BANNER} {lbl_txt} "
+            elif tight:
+                lbl_short = {"cloudflare": "CF", "local": "LAN", "ngrok": "ngrok"}.get(prov, lbl_txt[:6])
+                lbl_str = f"{dot_c}{dot_ch}{_RESET}{_BG_BANNER} {_BOLD if exp_item.state == 'active' else _GRAY}{lbl_short:<5}{_RESET}{_BG_BANNER} "
+            else:
+                lbl_str = f"{dot_c}{dot_ch}{_RESET}{_BG_BANNER} {_BOLD if exp_item.state == 'active' else _GRAY}{lbl_txt:<10}{_RESET}{_BG_BANNER} "
             parts.append(lbl_str)
             vis_off += _visible_len(lbl_str)
 
             if exp_item.state == "off":
-                off_txt = f"{_GRAY}off{_RESET}{_BG_BANNER}"
-                play_lbl = " ▶ "
-                gap = max(1, inner_w - vis_off - 3 - len(play_lbl) - 1)
-                parts.append(f"{off_txt}{' ' * gap}")
-                vis_off += 3 + gap
-                _add_chip(play_lbl, _BG_CHIP_CF_OFF, f"expose_enable:{prov}")
+                if inner_w >= 26:
+                    parts.append(f"{_GRAY}off{_RESET}{_BG_BANNER}")
+                    vis_off += 3
+                _append_tail([(" ▶ " if not ultra else "▶", _BG_CHIP_CF_OFF, f"expose_enable:{prov}")])
             elif exp_item.state == "starting":
-                st_txt = f"{_YELLOW}starting…{_RESET}{_BG_BANNER}"
-                stop_lbl = " ✕ "
-                gap = max(1, inner_w - vis_off - 9 - len(stop_lbl) - 1)
-                parts.append(f"{st_txt}{' ' * gap}")
-                vis_off += 9 + gap
-                _add_chip(stop_lbl, _BG_CHIP_DANGER, f"expose_revoke:{prov}")
+                st_lbl = "starting…" if inner_w >= 38 else "…"
+                parts.append(f"{_YELLOW}{st_lbl}{_RESET}{_BG_BANNER}")
+                vis_off += len(st_lbl)
+                _append_tail([(" ✕ " if not ultra else "✕", _BG_CHIP_DANGER, f"expose_revoke:{prov}")])
             elif exp_item.state == "active":
                 tail: list[tuple[str, str, str]] = []
-                if has_key:
-                    tail.append((" Key ", _BG_CHIP, f"expose_copy_key:{prov}"))
-                if has_rot:
-                    tail.append((" ↻ ", _BG_CHIP, f"expose_rotate:{prov}"))
-                tail.append((" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
+                if has_key and not ultra:
+                    tail.append((" Key " if not tight else "K", _BG_CHIP, f"expose_copy_key:{prov}"))
+                if has_rot and not ultra:
+                    tail.append((" ↻ " if not tight else "↻", _BG_CHIP, f"expose_rotate:{prov}"))
+                tail.append((" ✕ " if not ultra else "✕", _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
 
-                tail_len = sum(len(t[0]) for t in tail) + len(tail)  # 1 space before each chip
-                max_url = max(14, inner_w - vis_off - tail_len - 3)
-                url_disp = getattr(exp_item, "display_url", "") or exp_item.mcp_url
-                if len(url_disp) > max_url and url_disp.startswith("https://"):
-                    url_disp = url_disp[len("https://") :]
-                if len(url_disp) > max_url:
-                    url_disp = url_disp[: max_url - 1] + "…"
-                url_chip = f" {url_disp} "
-                url_bg = _BG_CHIP_URL if auth_mode == "oauth" else _BG_CHIP_CF_ON
-
-                _add_chip(url_chip, url_bg, f"expose_copy_url:{prov}")
-                gap = max(1, inner_w - vis_off - tail_len - 1)
-                parts.append(" " * gap)
-                vis_off += gap
-                for idx_t, (t_lbl, t_bg, t_act) in enumerate(tail):
-                    _add_chip(t_lbl, t_bg, t_act)
-                    if idx_t < len(tail) - 1:
-                        parts.append(" ")
-                        vis_off += 1
+                sep_chip = "" if ultra else " "
+                tail_len = sum(len(t[0]) for t in tail) + (len(sep_chip) * max(0, len(tail) - 1))
+                max_url = inner_w - vis_off - tail_len - (2 if ultra else 4)
+                if max_url >= 6:
+                    url_disp = getattr(exp_item, "display_url", "") or exp_item.mcp_url
+                    if len(url_disp) > max_url:
+                        for scheme in ("https://", "http://"):
+                            if url_disp.startswith(scheme):
+                                url_disp = url_disp[len(scheme) :]
+                                break
+                    if len(url_disp) > max_url:
+                        url_disp = url_disp[: max(1, max_url - 1)] + "…"
+                    url_chip = f" {url_disp} " if not ultra else url_disp
+                    url_bg = _BG_CHIP_URL if auth_mode == "oauth" else _BG_CHIP_CF_ON
+                    _add_chip(url_chip, url_bg, f"expose_copy_url:{prov}")
+                else:
+                    banner_hits.append((card_row_idx, 1, max(1, vis_off - 1), f"expose_copy_url:{prov}"))
+                _append_tail(tail)
             else:
-                tail_err = [(" ↻ ", _BG_CHIP, f"expose_enable:{prov}"), (" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")]
-                tail_len = sum(len(t[0]) for t in tail_err) + len(tail_err)
-                max_err = max(8, inner_w - vis_off - tail_len - 2)
-                err_txt = (exp_item.error or "error")
-                if len(err_txt) > max_err:
-                    err_txt = err_txt[: max_err - 1] + "…"
-                parts.append(f"{_YELLOW}{err_txt}{_RESET}{_BG_BANNER}")
-                vis_off += len(err_txt)
-                gap = max(1, inner_w - vis_off - tail_len - 1)
-                parts.append(" " * gap)
-                vis_off += gap
-                for idx_t, (t_lbl, t_bg, t_act) in enumerate(tail_err):
-                    _add_chip(t_lbl, t_bg, t_act)
-                    if idx_t < len(tail_err) - 1:
-                        parts.append(" ")
-                        vis_off += 1
+                if ultra or tight:
+                    tail_err = [("↻", _BG_CHIP, f"expose_enable:{prov}"), ("✕", _BG_CHIP_DANGER, f"expose_revoke:{prov}")]
+                else:
+                    tail_err = [(" ↻ ", _BG_CHIP, f"expose_enable:{prov}"), (" ✕ ", _BG_CHIP_DANGER, f"expose_revoke:{prov}")]
+                sep_chip = "" if ultra else " "
+                tail_len = sum(len(t[0]) for t in tail_err) + (len(sep_chip) * max(0, len(tail_err) - 1))
+                max_err = inner_w - vis_off - tail_len - 3
+                if max_err >= 4:
+                    err_txt = exp_item.error or "error"
+                    if len(err_txt) > max_err:
+                        err_txt = err_txt[: max(1, max_err - 1)] + "…"
+                    parts.append(f"{_YELLOW}{err_txt}{_RESET}{_BG_BANNER}")
+                    vis_off += len(err_txt)
+                _append_tail(tail_err)
 
             return _row("".join(parts))
+
+        exp_list = list(exps or [])
+        has_managed_ngrok = any(e.provider == "ngrok" and e.state in ("active", "starting") for e in exp_list)
+        has_ext = bool(self._public_url and not has_managed_ngrok)
+        has_endpoints = has_ext or bool(exp_list)
+        ep_rows_count = (1 if has_ext else 0) + len(exp_list)
+
+        show_hint = body_h >= (10 if has_endpoints else 8)
+        fixed_rows = 5 + (1 + ep_rows_count if has_endpoints else 0) + (2 if show_hint else 0) + 1
+
+        mount_styled = [m[0] for m in mount_entries]
+        mcp_styled = [m[0] for m in mcp_entries]
+        need_mounts = _estimate_lines(mount_styled)
+        need_mcps = _estimate_lines(mcp_styled) if mcp_styled else 0
+
+        # Dynamically allocate vertical space so huge Mounts/MCPs lists never push endpoints off screen
+        avail_list_rows = max(1 + (1 if mcp_styled else 0), body_h - fixed_rows)
+        if not mcp_styled:
+            max_mount_lines = min(need_mounts, max(1, avail_list_rows))
+            max_mcp_lines = 0
+        elif need_mounts + need_mcps <= avail_list_rows:
+            max_mount_lines = need_mounts
+            max_mcp_lines = need_mcps
+        else:
+            half = max(1, avail_list_rows // 2)
+            if need_mounts <= half:
+                max_mount_lines = need_mounts
+                max_mcp_lines = max(1, avail_list_rows - max_mount_lines)
+            elif need_mcps <= half:
+                max_mcp_lines = need_mcps
+                max_mount_lines = max(1, avail_list_rows - max_mcp_lines)
+            else:
+                max_mount_lines = max(1, avail_list_rows - half)
+                max_mcp_lines = max(1, half)
 
         card: list[str] = [top]
         card.append(_make_title_row(len(card)))
         card.append(sep)
-        card.append(
-            _row(
-                f"  {_GRAY}Mode{_RESET}{_BG_BANNER}      {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-                f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-                f"{_GRAY}Mounts{_RESET}{_BG_BANNER} {_WHITE}{len(self._workspaces)}{_RESET}{_BG_BANNER} {_GRAY}({ws_list or 'none'}){_RESET}{_BG_BANNER}"
+        card.append(_row(mode_line))
+        card.append(_make_pin_row(len(card)))
+        card.extend(
+            _pack_labeled_items(
+                f"Mounts ({len(mount_styled)})",
+                mount_styled,
+                card_row_idx=len(card),
+                max_lines=max_mount_lines,
+                detail_action="open_hub_mounts",
             )
         )
-        card.append(_make_pin_row(len(card)))
+        if mcp_styled:
+            card.extend(
+                _pack_labeled_items(
+                    f"MCPs ({len(mcp_styled)})",
+                    mcp_styled,
+                    card_row_idx=len(card),
+                    max_lines=max_mcp_lines,
+                    detail_action="open_hub_mcps",
+                )
+            )
 
-        exp_list = list(exps or [])
-        has_managed_ngrok = any(e.provider == "ngrok" and e.state in ("active", "starting") for e in exp_list)
-        if (self._public_url and not has_managed_ngrok) or exp_list:
+        if has_endpoints:
             card.append(sep)
-            if self._public_url and not has_managed_ngrok:
+            if has_ext:
                 card.append(_make_external_row(len(card)))
             for exp_item in exp_list:
                 card.append(_make_endpoint_row(exp_item, len(card)))
 
-        card.append(sep)
-        if has_logs:
-            hint_line = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click URL/PIN copy · ▶ start · ★ auto · ↻ rotate · ✕ stop · [b]/Esc logs{_RESET}{_BG_BANNER}"
-        else:
-            hint_line = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ start · ★ auto · ↻ rotate · ✕ stop){_RESET}{_BG_BANNER}"
-        card.append(_row(hint_line))
+        if show_hint:
+            card.append(sep)
+            if has_logs:
+                h_full = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click URL/PIN copy · ▶ start · ★ auto · ↻ rotate · ✕ stop · [b]/Esc logs{_RESET}{_BG_BANNER}"
+                h_mid = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click URL/PIN · ▶ start · ★ auto · ↻ rotate · ✕ stop · Esc logs{_RESET}{_BG_BANNER}"
+                h_short = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click copy · [b]/Esc logs{_RESET}{_BG_BANNER}"
+            else:
+                h_full = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ start · ★ auto · ↻ rotate · ✕ stop){_RESET}{_BG_BANNER}"
+                h_mid = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ · ★ · ↻ · ✕){_RESET}{_BG_BANNER}"
+                h_short = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Waiting for calls…{_RESET}{_BG_BANNER}"
+            if _visible_len(h_full) <= inner_w - 1:
+                hint_line = h_full
+            elif _visible_len(h_mid) <= inner_w - 1:
+                hint_line = h_mid
+            else:
+                hint_line = h_short
+            card.append(_row(hint_line))
+
         card.append(bot)
 
         top_pad = max(0, (body_h - len(card)) // 3) if body_h > len(card) else 0
-        for card_row_idx, vis_off, seg_len, act in banner_hits:
-            screen_row = body_start_row + top_pad + card_row_idx
-            if screen_row < body_start_row + body_h:
-                c1 = pad_left + 2 + vis_off
-                c2 = c1 + seg_len - 1
-                if c2 <= width:
-                    self._action_hitmap.append((screen_row, c1, c2, act))
-
+        _register_card_hits(len(card), top_pad)
         if top_pad > 0:
             return [""] * top_pad + card
         return card
@@ -937,6 +1313,17 @@ class FolderPassTUI:
 
     def _build_footer_bar(self, width: int, footer_row: int) -> str:
         """Single crisp footer bar: live per-channel ping health on left, clickable keys on right."""
+        if self._confirm_quit_until > time.monotonic():
+            n_tun = self._active_tunnel_count()
+            tun_txt = f" & {n_tun} active tunnel{'s' if n_tun != 1 else ''}" if n_tun > 0 else ""
+            qk = self._confirm_quit_key or "Ctrl+C"
+            msg_full = f" ⚠ Press {qk} again to stop FolderPass{tun_txt}  (Esc cancels) "
+            msg_mid = f" ⚠ {qk} again to quit ({n_tun} tunnel{'s' if n_tun != 1 else ''}) " if n_tun > 0 else f" ⚠ Press {qk} again to quit "
+            msg_min = f" ⚠ {qk} again to quit "
+            msg = msg_full if len(msg_full) <= width else (msg_mid if len(msg_mid) <= width else msg_min)
+            clipped = _clip_ansi(msg, width)
+            pad = max(0, width - _visible_len(clipped))
+            return f"{_BG_QUIT_BAR}{clipped}{' ' * pad}{_RESET}"
         if self._select_mode:
             msg = " SELECT MODE — drag to highlight & Ctrl+Shift+C  │  Press [m] for clicks "
             clipped = _clip_ansi(msg, width)
@@ -975,7 +1362,7 @@ class FolderPassTUI:
         for action, key_lbl, name_lbl in items:
             seg = f"{key_lbl}{joiner}{name_lbl}"
             need = len(seg) + (len(sep_str) if chosen else 0)
-            if used + need > max(0, width - 22):
+            if used + need > max(0, width - (12 if width < 40 else 22)):
                 break
             chosen.append((action, key_lbl, name_lbl, seg))
             used += need
@@ -1146,8 +1533,8 @@ class FolderPassTUI:
 
     def _render_frame(self, width: int, height: int) -> str:
         """Render the complete TUI frame into a string (used by live loop and unit tests)."""
-        width = max(50, width)
-        height = max(10, height)
+        width = max(16, width)
+        height = max(4, height)
         exps = self._exposure_snapshots()
 
         header_rows = 1
@@ -1232,13 +1619,21 @@ class FolderPassTUI:
             return
         with self._lock:
             if btn == 64:
-                self._scroll_from_bottom += 3
+                if self._showing_banner() and self._hub_detail:
+                    self._hub_detail_scroll = max(0, self._hub_detail_scroll - 3)
+                else:
+                    self._scroll_from_bottom += 3
                 return
             if btn == 65:
-                self._scroll_from_bottom = max(0, self._scroll_from_bottom - 3)
+                if self._showing_banner() and self._hub_detail:
+                    self._hub_detail_scroll += 3
+                else:
+                    self._scroll_from_bottom = max(0, self._scroll_from_bottom - 3)
                 return
             if btn != 0:
                 return
+            if self._confirm_quit_until > 0:
+                self._confirm_quit_until = 0.0
 
             for ar, c1, c2, action in self._action_hitmap:
                 if row == ar and c1 <= col <= c2:
@@ -1278,31 +1673,53 @@ class FolderPassTUI:
 
             if buf.startswith("\033[A"):
                 with self._lock:
-                    self._scroll_from_bottom += 1
+                    if self._showing_banner() and self._hub_detail:
+                        self._hub_detail_scroll = max(0, self._hub_detail_scroll - 1)
+                    else:
+                        self._scroll_from_bottom += 1
                 buf = buf[3:]
                 self._dirty.set()
                 continue
             if buf.startswith("\033[B"):
                 with self._lock:
-                    self._scroll_from_bottom = max(0, self._scroll_from_bottom - 1)
+                    if self._showing_banner() and self._hub_detail:
+                        self._hub_detail_scroll += 1
+                    else:
+                        self._scroll_from_bottom = max(0, self._scroll_from_bottom - 1)
                 buf = buf[3:]
                 self._dirty.set()
                 continue
             if buf.startswith("\033[5~"):
                 with self._lock:
-                    self._scroll_from_bottom += 10
+                    if self._showing_banner() and self._hub_detail:
+                        self._hub_detail_scroll = max(0, self._hub_detail_scroll - 10)
+                    else:
+                        self._scroll_from_bottom += 10
                 buf = buf[4:]
                 self._dirty.set()
                 continue
             if buf.startswith("\033[6~"):
                 with self._lock:
-                    self._scroll_from_bottom = max(0, self._scroll_from_bottom - 10)
+                    if self._showing_banner() and self._hub_detail:
+                        self._hub_detail_scroll += 10
+                    else:
+                        self._scroll_from_bottom = max(0, self._scroll_from_bottom - 10)
                 buf = buf[4:]
                 self._dirty.set()
                 continue
             if buf.startswith("\033"):
                 if len(buf) == 1:
                     with self._lock:
+                        if self._confirm_quit_until > time.monotonic():
+                            self._confirm_quit_until = 0.0
+                            self._set_status("Exit cancelled", tone="info", ttl_sec=1.5)
+                            self._dirty.set()
+                            return ""
+                        if self._hub_detail:
+                            self._hub_detail = ""
+                            self._hub_detail_scroll = 0
+                            self._dirty.set()
+                            return ""
                         if self._show_health or self._show_banner:
                             self._show_health = False
                             self._show_banner = False
@@ -1315,9 +1732,19 @@ class FolderPassTUI:
 
             ch = buf[0]
             buf = buf[1:]
-            if ch in ("\x03", "\x11"):
-                self._stop.set()
-                return ""
+            if ch in ("\x03", "\x04", "\x11"):
+                qk = {"\x03": "Ctrl+C", "\x04": "Ctrl+D", "\x11": "Ctrl+Q"}[ch]
+                now_m = time.monotonic()
+                with self._lock:
+                    if self._confirm_quit_until > now_m:
+                        self._confirm_quit_until = 0.0
+                        self._stop.set()
+                        return ""
+                    self._confirm_undo = False
+                    self._confirm_quit_key = qk
+                    self._confirm_quit_until = now_m + _QUIT_CONFIRM_SEC
+                self._dirty.set()
+                continue
 
             key_map = {
                 "y": "copy_url",
@@ -1361,13 +1788,21 @@ class FolderPassTUI:
             action = key_map.get(ch)
             if action:
                 with self._lock:
+                    self._confirm_quit_until = 0.0
                     self._trigger_action(action)
                 self._dirty.set()
             else:
                 with self._lock:
+                    changed = False
+                    if self._confirm_quit_until > 0:
+                        self._confirm_quit_until = 0.0
+                        self._set_status("Exit cancelled", tone="info", ttl_sec=1.5)
+                        changed = True
                     if self._confirm_undo:
                         self._confirm_undo = False
                         self._set_status("Undo cancelled", tone="info", ttl_sec=2.0)
+                        changed = True
+                    if changed:
                         self._dirty.set()
         return buf
 
@@ -1415,6 +1850,9 @@ class FolderPassTUI:
                     if self._status_msg and self._status_expires_at > 0 and now_m >= self._status_expires_at:
                         self._status_msg = ""
                         self._status_expires_at = 0.0
+                        self._dirty.set()
+                    if self._confirm_quit_until > 0 and now_m >= self._confirm_quit_until:
+                        self._confirm_quit_until = 0.0
                         self._dirty.set()
                     if self._health is not None and (now_m - last_health_tick) >= 1.0:
                         last_health_tick = now_m

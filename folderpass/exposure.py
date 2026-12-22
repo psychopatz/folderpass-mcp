@@ -87,6 +87,107 @@ def _normalize_domain(raw: str) -> str:
     return val.split("/", 1)[0].strip().lower()
 
 
+def _extract_ngrok_url_arg(argv: Sequence[str]) -> str:
+    """Extract normalized `--url` / `--domain` argument from an ngrok command line."""
+    for idx, tok in enumerate(argv):
+        if tok.startswith("--url="):
+            return _normalize_domain(tok.split("=", 1)[1])
+        if tok.startswith("--domain="):
+            return _normalize_domain(tok.split("=", 1)[1])
+        if tok in ("--url", "--domain") and idx + 1 < len(argv):
+            return _normalize_domain(argv[idx + 1])
+    return ""
+
+
+def _find_stale_ngrok_pids(domain: str) -> list[int]:
+    """Find local ngrok processes holding the exact same static domain (POSIX /proc scan)."""
+    target = _normalize_domain(domain)
+    if not target or os.name != "posix":
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    matches: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (my_pid, parent_pid):
+            continue
+        try:
+            if my_uid is not None and entry.stat().st_uid != my_uid:
+                continue
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+        if not argv:
+            continue
+        exe = os.path.basename(argv[0]).lower()
+        if exe != "ngrok" or "http" not in argv[1:]:
+            continue
+        if _extract_ngrok_url_arg(argv[1:]) == target:
+            matches.append(pid)
+    return matches
+
+
+def _terminate_pid(pid: int, timeout_sec: float = 2.0) -> bool:
+    """Stop a stale local process by PID (SIGTERM then SIGKILL fallback)."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + max(0.2, timeout_sec)
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return True
+        time.sleep(0.05)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    time.sleep(0.1)
+    return True
+
+
+def _reclaim_stale_ngrok(domain: str) -> int:
+    """Terminate any local orphaned ngrok processes holding `domain`."""
+    killed = 0
+    for pid in _find_stale_ngrok_pids(domain):
+        if _terminate_pid(pid):
+            killed += 1
+    return killed
+
+
+def _format_ngrok_error(lines: Sequence[str], returncode: int | None) -> str:
+    """Produce a concise, human-readable error message from ngrok stdout lines."""
+    joined = "\n".join(lines)
+    if "ERR_NGROK_334" in joined:
+        return "Already online elsewhere (ERR_NGROK_334)"
+    err_line = next(
+        (ln for ln in reversed(lines) if "lvl=eror" in ln or "ERR_NGROK_" in ln),
+        None,
+    )
+    tail = err_line or (lines[-1] if lines else f"exit code {returncode}")
+    tail = re.sub(r"^ERROR:\s*", "", tail).strip()
+    return f"ngrok exited early: {tail[:140]}"
+
+
 def detect_lan_ipv4() -> str | None:
     """Detect this machine's primary private/LAN IPv4 address without sending network traffic."""
     for target in (("10.255.255.255", 1), ("192.0.2.1", 80), ("1.1.1.1", 80)):
@@ -203,24 +304,14 @@ class NgrokTunnelProvider(TunnelProvider):
             return False, "ngrok not found in PATH or /usr/local/bin"
         return True, binary
 
-    def start(
+    def _wait_for_ngrok(
         self,
-        local_url: str,
+        cmd: list[str],
         *,
         cancel_event: threading.Event,
-        timeout_sec: float = 25.0,
-    ) -> TunnelHandle:
-        binary = self._find_binary()
-        if not binary:
-            raise RuntimeError("ngrok is not installed (expected in PATH or /usr/local/bin)")
-
-        parsed = urlsplit(str(local_url or "http://127.0.0.1:8787"))
-        port = int(parsed.port or 8787)
-        cmd = [binary, "http"]
-        if self._domain:
-            cmd.append(f"--url={self._domain}")
-        cmd.extend([str(port), "--log=stdout"])
-
+        deadline: float,
+        timeout_sec: float,
+    ) -> tuple[subprocess.Popen[str] | None, str, list[str]]:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -263,24 +354,74 @@ class NgrokTunnelProvider(TunnelProvider):
         reader = threading.Thread(target=_drain_output, name="folderpass-ngrok-reader", daemon=True)
         reader.start()
 
-        deadline = time.monotonic() + max(2.0, timeout_sec)
         while not ready_ev.is_set():
             if cancel_event.is_set():
                 _terminate_process_group(proc)
                 raise RuntimeError("Cancelled")
             if proc.poll() is not None and exited_ev.is_set() and not ready_ev.is_set():
-                err_line = next(
-                    (ln for ln in reversed(recent_lines) if "lvl=eror" in ln or "ERR_NGROK_" in ln),
-                    None,
-                )
-                tail = err_line or (recent_lines[-1] if recent_lines else f"exit code {proc.returncode}")
-                raise RuntimeError(f"ngrok exited early: {tail[:160]}")
+                return proc, "", recent_lines
             if time.monotonic() >= deadline:
                 _terminate_process_group(proc)
                 raise RuntimeError(f"Timed out waiting for ngrok URL ({int(timeout_sec)}s)")
             time.sleep(0.05)
 
-        public_url = found_url[0]
+        return proc, found_url[0], recent_lines
+
+    def start(
+        self,
+        local_url: str,
+        *,
+        cancel_event: threading.Event,
+        timeout_sec: float = 25.0,
+    ) -> TunnelHandle:
+        binary = self._find_binary()
+        if not binary:
+            raise RuntimeError("ngrok is not installed (expected in PATH or /usr/local/bin)")
+
+        parsed = urlsplit(str(local_url or "http://127.0.0.1:8787"))
+        port = int(parsed.port or 8787)
+        cmd = [binary, "http"]
+        if self._domain:
+            cmd.append(f"--url={self._domain}")
+        cmd.extend([str(port), "--log=stdout"])
+
+        deadline = time.monotonic() + max(2.0, timeout_sec)
+        # Reclaim any orphaned local ngrok process already holding our exact static domain.
+        if self._domain:
+            reclaimed = _reclaim_stale_ngrok(self._domain)
+            if reclaimed > 0 and not cancel_event.is_set():
+                cancel_event.wait(0.6)
+
+        max_attempts = 3 if self._domain else 1
+        proc: subprocess.Popen[str] | None = None
+        public_url = ""
+        recent_lines: list[str] = []
+
+        for attempt in range(max_attempts):
+            if cancel_event.is_set():
+                raise RuntimeError("Cancelled")
+            proc, public_url, recent_lines = self._wait_for_ngrok(
+                cmd,
+                cancel_event=cancel_event,
+                deadline=deadline,
+                timeout_sec=timeout_sec,
+            )
+            if public_url:
+                break
+            is_conflict = any("ERR_NGROK_334" in ln for ln in recent_lines)
+            if is_conflict and self._domain and attempt < max_attempts - 1:
+                _reclaim_stale_ngrok(self._domain)
+                delay = 0.8 * (attempt + 1)
+                if time.monotonic() + delay < deadline:
+                    if cancel_event.wait(delay):
+                        raise RuntimeError("Cancelled")
+                    continue
+            rc = proc.returncode if proc is not None else None
+            raise RuntimeError(_format_ngrok_error(recent_lines, rc))
+
+        if proc is None or not public_url:
+            raise RuntimeError(_format_ngrok_error(recent_lines, None))
+
         host = _extract_host(public_url)
         if not host:
             _terminate_process_group(proc)

@@ -755,5 +755,76 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.assertIn(2, self.tui._row_hitmap)
 
 
+class NgrokAutostartRecoveryTests(unittest.TestCase):
+    def test_extract_ngrok_url_arg_and_error_formatting(self) -> None:
+        from folderpass.exposure import _extract_ngrok_url_arg, _format_ngrok_error
+
+        self.assertEqual(
+            _extract_ngrok_url_arg(["http", "--url=Demo.Ngrok-Free.Dev", "8787"]),
+            "demo.ngrok-free.dev",
+        )
+        self.assertEqual(
+            _extract_ngrok_url_arg(["http", "--url", "https://demo.ngrok-free.dev/", "8787"]),
+            "demo.ngrok-free.dev",
+        )
+        self.assertEqual(
+            _extract_ngrok_url_arg(["http", "--domain=legacy.ngrok.io", "8787"]),
+            "legacy.ngrok.io",
+        )
+        self.assertEqual(_extract_ngrok_url_arg(["http", "8787"]), "")
+
+        msg_334 = _format_ngrok_error(["ERROR:  ERR_NGROK_334"], 1)
+        self.assertIn("ERR_NGROK_334", msg_334)
+        self.assertNotIn("ERROR:", msg_334)
+
+        msg_other = _format_ngrok_error(["ERROR:  authentication failed"], 1)
+        self.assertEqual(msg_other, "ngrok exited early: authentication failed")
+
+    def test_start_reclaims_stale_ngrok_and_retries_after_err_ngrok_334(self) -> None:
+        from unittest import mock
+
+        prov = NgrokTunnelProvider()
+        prov.configure_ngrok(domain="retry-demo.ngrok-free.dev")
+
+        fake_proc_fail = mock.MagicMock(returncode=1)
+        fake_proc_ok = mock.MagicMock(returncode=None)
+        fake_proc_ok.poll.return_value = None
+
+        reclaim_calls: list[str] = []
+
+        def _fake_reclaim(domain: str) -> int:
+            reclaim_calls.append(domain)
+            return 1 if len(reclaim_calls) == 1 else 0
+
+        with (
+            mock.patch.object(prov, "_find_binary", return_value="/usr/local/bin/ngrok"),
+            mock.patch("folderpass.exposure._reclaim_stale_ngrok", side_effect=_fake_reclaim),
+            mock.patch.object(
+                prov,
+                "_wait_for_ngrok",
+                side_effect=[
+                    (fake_proc_fail, "", ["ERROR:  ERR_NGROK_334"]),
+                    (fake_proc_ok, "https://retry-demo.ngrok-free.dev", []),
+                ],
+            ),
+        ):
+            handle = prov.start("http://127.0.0.1:8787", cancel_event=threading.Event(), timeout_sec=10.0)
+            self.assertEqual(handle.public_url, "https://retry-demo.ngrok-free.dev")
+            self.assertEqual(handle.host, "retry-demo.ngrok-free.dev")
+            self.assertTrue(handle.is_alive())
+            self.assertGreaterEqual(len(reclaim_calls), 2)
+            self.assertEqual(reclaim_calls[0], "retry-demo.ngrok-free.dev")
+
+    def test_mcp_bridge_server_statuses_is_non_blocking(self) -> None:
+        from folderpass.mcp_bridge import McpBridge, McpServerSpec
+
+        bridge = McpBridge([McpServerSpec(name="nonexistent-mcp", command="/does/not/exist")])
+        statuses = bridge.server_statuses()
+        self.assertEqual(
+            statuses,
+            [{"name": "nonexistent-mcp", "slug": "nonexistent_mcp", "running": False, "tool_count": None}],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

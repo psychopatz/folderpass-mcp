@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import signal
 import sys
 import urllib.error
 import urllib.request
@@ -139,6 +140,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             public_url=ext_base,
             pin_hint=pin if generated_pin else pin,
             workspaces=sorted(workspaces),
+            workspace_modes={alias: spec.mode for alias, spec in workspaces.items()},
+            workspace_missing=[alias for alias, spec in workspaces.items() if not spec.path.is_dir()],
+            mcp_statuses_callback=ctx.mcp_bridge.server_statuses,
             undo_callback=_undo_latest,
             version=__version__,
             safe_mode=settings.safe_mode,
@@ -149,6 +153,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             health_tracker=ctx.health,
         )
         ctx.console.attach_tui(tui)
+        prev_handlers: dict[int, object] = {}
+
+        def _handle_exit_signal(_signum: int, _frame: object) -> None:
+            tui.stop()
+
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.signal(sig, _handle_exit_signal)
+                except (OSError, ValueError):
+                    pass
+
         srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
         srv_thread.start()
         ctx.exposure.start_autorun(extra_providers=expose_providers, wait=False)
@@ -157,6 +174,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)  # type: ignore[arg-type]
+                except (OSError, ValueError):
+                    pass
             ctx.exposure.close()
             ctx.mcp_bridge.close_all()
             server.shutdown()
@@ -195,11 +217,44 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         else:
             print(f"Exposure ({exp_snap.provider}) failed: {exp_snap.error}", flush=True)
 
+    import time as _time
+
+    prev_handlers_headless: dict[int, object] = {}
+    last_sigint_at = [0.0]
+
+    def _handle_headless_exit(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt()
+
+    def _handle_headless_sigint(_signum: int, _frame: object) -> None:
+        now_m = _time.monotonic()
+        if now_m < last_sigint_at[0]:
+            raise KeyboardInterrupt()
+        last_sigint_at[0] = now_m + 3.0
+        print("\n⚠ Press Ctrl+C again within 3s to stop FolderPass MCP server.", flush=True)
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers_headless[sig] = signal.signal(sig, _handle_headless_exit)
+            except (OSError, ValueError):
+                pass
+    if sys.stdin.isatty():
+        try:
+            prev_handlers_headless[signal.SIGINT] = signal.signal(signal.SIGINT, _handle_headless_sigint)
+        except (OSError, ValueError):
+            pass
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down FolderPass MCP server.", flush=True)
     finally:
+        for sig, prev in prev_handlers_headless.items():
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
         ctx.exposure.close()
         ctx.mcp_bridge.close_all()
         server.server_close()

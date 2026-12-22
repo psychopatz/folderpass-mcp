@@ -201,6 +201,18 @@ class StdioMcpClient:
                     pass
             self._proc = None
 
+    def status_info(self) -> dict[str, Any]:
+        """Return non-blocking runtime status without spawning the child process."""
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+            tool_count = len(self._cached_tools) if self._cached_tools is not None else None
+        return {
+            "name": self.spec.name,
+            "slug": self.slug,
+            "running": running,
+            "tool_count": tool_count,
+        }
+
     def close(self) -> None:
         with self._lock:
             self._terminate_locked()
@@ -218,6 +230,9 @@ class McpBridge:
     @property
     def server_names(self) -> list[str]:
         return [c.spec.name for c in self._clients.values()]
+
+    def server_statuses(self) -> list[dict[str, Any]]:
+        return [c.status_info() for c in self._clients.values()]
 
     def list_tool_schemas(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
