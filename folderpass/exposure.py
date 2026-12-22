@@ -269,8 +269,12 @@ class NgrokTunnelProvider(TunnelProvider):
                 _terminate_process_group(proc)
                 raise RuntimeError("Cancelled")
             if proc.poll() is not None and exited_ev.is_set() and not ready_ev.is_set():
-                tail = recent_lines[-1] if recent_lines else f"exit code {proc.returncode}"
-                raise RuntimeError(f"ngrok exited early: {tail[:120]}")
+                err_line = next(
+                    (ln for ln in reversed(recent_lines) if "lvl=eror" in ln or "ERR_NGROK_" in ln),
+                    None,
+                )
+                tail = err_line or (recent_lines[-1] if recent_lines else f"exit code {proc.returncode}")
+                raise RuntimeError(f"ngrok exited early: {tail[:160]}")
             if time.monotonic() >= deadline:
                 _terminate_process_group(proc)
                 raise RuntimeError(f"Timed out waiting for ngrok URL ({int(timeout_sec)}s)")
