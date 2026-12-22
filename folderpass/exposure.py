@@ -132,7 +132,7 @@ class CloudflareQuickTunnelProvider(TunnelProvider):
     """Zero-config Cloudflare Quick Tunnel (`*.trycloudflare.com`) via `cloudflared`."""
 
     name = "cloudflare"
-    label = "CF"
+    label = "Cloudflare"
 
     def _find_binary(self) -> str | None:
         found = shutil.which("cloudflared")
@@ -248,7 +248,7 @@ class ExposureSnapshot:
     """Immutable view of the active dynamic exposure state for TUI/HTTP/CLI."""
 
     provider: str = "cloudflare"
-    label: str = "CF"
+    label: str = "Cloudflare"
     state: str = "off"  # "off" | "starting" | "active" | "error"
     public_url: str = ""
     mcp_url: str = ""
@@ -295,9 +295,9 @@ class ExposureManager:
     def _resolve_label(self, provider_name: str) -> str:
         try:
             prov = self._provider_factory(provider_name)
-            return prov.label or provider_name.upper()[:6]
+            return prov.label or provider_name.capitalize()
         except Exception:
-            return provider_name.upper()[:6] or "TUN"
+            return provider_name.capitalize() or "Tunnel"
 
     def subscribe(self, callback: Callable[[ExposureSnapshot, str], None]) -> None:
         with self._lock:
@@ -355,7 +355,7 @@ class ExposureManager:
         except Exception as exc:
             snap = ExposureSnapshot(
                 provider=prov_name,
-                label=prov_name.upper()[:6] or "TUN",
+                label=prov_name.capitalize() or "Tunnel",
                 state="error",
                 error=str(exc),
                 generation=self._generation,
@@ -365,7 +365,7 @@ class ExposureManager:
             self._notify(snap, "error")
             return snap
 
-        label = prov_obj.label or prov_name.upper()[:6]
+        label = prov_obj.label or prov_name.capitalize()
         old_handle: TunnelHandle | None = None
 
         with self._lock:
@@ -414,7 +414,7 @@ class ExposureManager:
         return snap
 
     def _run_start(self, prov_obj: TunnelProvider, gen: int, cancel_ev: threading.Event) -> None:
-        label = prov_obj.label or prov_obj.name.upper()[:6]
+        label = prov_obj.label or prov_obj.name.capitalize()
         try:
             handle = prov_obj.start(
                 self._local_url,

@@ -31,7 +31,7 @@ from folderpass.tui import FolderPassTUI, TuiEvent, _strip_ansi
 
 class _FakeTunnelProvider(TunnelProvider):
     name = "cloudflare"
-    label = "CF"
+    label = "Cloudflare"
 
     def __init__(self) -> None:
         self.counter = 0
@@ -330,10 +330,11 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.fail(f"Timed out waiting for exposure active (current={self.manager.snapshot()})")
 
     def test_banner_enable_auto_copies_url_masks_key_rotates_and_revokes(self) -> None:
-        # Initially OFF: banner shows Enable & Copy button and Row 1 shows +CF
+        # Initially OFF: banner shows Enable & Copy button and Row 1 shows +Cloudflare
         frame_off = _strip_ansi(self.tui._render_frame(110, 24))
         self.assertIn("Enable & Copy", frame_off)
-        self.assertIn("+CF", frame_off)
+        self.assertIn("Cloudflare OFF", frame_off)
+        self.assertIn("+Cloudflare", frame_off)
 
         # Click the banner button (not Row 1) to enable
         banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable")
@@ -343,8 +344,9 @@ class TuiExposureInteractionTests(unittest.TestCase):
         snap1 = self.manager.snapshot()
         self.assertEqual(self.copied[-1], snap1.mcp_url)
 
-        # Active frame shows CF URL in Row 2, NEVER leaks raw token
+        # Active frame shows Cloudflare URL in Row 2, NEVER leaks raw token
         frame_on = _strip_ansi(self.tui._render_frame(110, 24))
+        self.assertIn("Cloudflare", frame_on)
         self.assertIn(snap1.mcp_url, frame_on)
         self.assertIn("Key: ••••••••", frame_on)
         self.assertNotIn(snap1.token, frame_on)

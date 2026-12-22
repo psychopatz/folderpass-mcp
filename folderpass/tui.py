@@ -374,7 +374,7 @@ class FolderPassTUI:
                     tone="ok" if ok else "warn",
                 )
             else:
-                lbl = snap.label if snap is not None else "CF"
+                lbl = snap.label if snap is not None else "Cloudflare"
                 self._set_status(f"Starting {lbl} quick tunnel…", tone="info", ttl_sec=12.0)
                 self._exposure.enable()
         elif action == "expose_copy_url":
@@ -405,7 +405,7 @@ class FolderPassTUI:
                 self._set_status("Dynamic exposure unavailable", tone="warn")
                 return
             snap = self._exposure_snapshot()
-            lbl = snap.label if snap is not None else "CF"
+            lbl = snap.label if snap is not None else "Cloudflare"
             self._set_status(f"Rotating {lbl} URL & Key…", tone="info", ttl_sec=12.0)
             self._exposure.rotate()
         elif action == "expose_revoke":
@@ -526,7 +526,7 @@ class FolderPassTUI:
 
     def _build_exposure_bar(self, width: int, exp: Any) -> str:
         """Row 2 (conditional): Active/starting/error dynamic tunnel URL + masked Key + Rotate + Revoke."""
-        lbl = exp.label or "CF"
+        lbl = exp.label or "Cloudflare"
         if exp.state == "starting":
             left = f" {_YELLOW}◐{_RESET}{_BG_EXP_BAR} {_CYAN}{_BOLD}{lbl}{_RESET}{_BG_EXP_BAR} Starting quick tunnel…"
             cancel_lbl = " ✕ Cancel "
