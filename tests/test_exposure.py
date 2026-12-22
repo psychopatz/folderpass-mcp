@@ -679,6 +679,9 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.assertIn("https://swiss-hub.ngrok-free.dev/mcp", frame_ng)
         self.assertIn("★", frame_ng)
 
+        # Local/LAN helper link is hidden while OFF to avoid clutter
+        self.assertNotIn("expose_open_helper:local", {h[3] for h in self.tui._action_hitmap})
+
         # Click icon ▶ inside banner for Local/LAN
         loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable:local")
         self.tui._handle_click(0, loc_banner_hit[1], loc_banner_hit[0], is_press=True)
@@ -688,15 +691,22 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.assertEqual(self.copied[-1], loc1.mcp_url)
         self.assertIn("192.168.50.10:8787", loc1.mcp_url)
 
-        # Banner renders FULL visible Local/LAN URL + ★/☆ autorun star + ↻ + ✕ (omits Key chip)
+        # Banner renders FULL visible Local/LAN URL + ★/☆ autorun star + ↗ + ↻ + ✕ (omits Key chip)
         frame_loc = _strip_ansi(self.tui._render_frame(110, 26))
         self.assertIn(loc1.mcp_url, frame_loc)
         self.assertIn(loc1.token, frame_loc)
+        self.assertIn("↗", frame_loc)
         self.assertNotIn("••••••••/mcp", frame_loc)
         loc_actions = {h[3] for h in self.tui._action_hitmap if h[3].endswith(":local")}
         self.assertEqual(
             loc_actions,
-            {"expose_copy_url:local", "expose_autorun:local", "expose_rotate:local", "expose_revoke:local"},
+            {
+                "expose_copy_url:local",
+                "expose_autorun:local",
+                "expose_open_helper:local",
+                "expose_rotate:local",
+                "expose_revoke:local",
+            },
         )
 
         # Toggle autorun star on Local/LAN right inside the banner -> persists to settings.json

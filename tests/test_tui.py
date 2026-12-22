@@ -46,9 +46,10 @@ class FolderPassTuiLayoutTests(unittest.TestCase):
         self.assertNotIn(self.secret_pin, plain)
         self.assertIn("Auth PIN", plain)
         self.assertIn("••••••••", plain)
-        # Banner shows cleanly when empty, with [b]Hub shortcut and clickable FolderPass brand
+        # Banner shows cleanly when empty, with clickable Hub in top bar and decluttered footer (no [b] Hub)
         self.assertIn("F O L D E R P A S S", plain)
-        self.assertIn("[b]", plain)
+        self.assertIn("Hub", plain.splitlines()[0])
+        self.assertNotIn("[b]", plain.splitlines()[-1])
         # No broken box glyphs (⧉ / ✎)
         self.assertNotIn("⧉", plain)
         self.assertNotIn("✎", plain)

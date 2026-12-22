@@ -1,4 +1,4 @@
-"""Command-line interface for FolderPass MCP (`init`, `serve`, `doctor`, `undo`, `audit`)."""
+"""Command-line interface for FolderPass MCP (`init`, `serve`, `config`, `doctor`, `undo`, `audit`)."""
 
 from __future__ import annotations
 
@@ -14,13 +14,19 @@ from typing import Sequence
 
 from . import SERVER_NAME, __version__
 from .audit import AuditLogger
+import os
+
 from .config import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    EDITABLE_SETTINGS,
+    SETTINGS_BY_KEY,
     ConfigError,
     ServerSettings,
+    SettingsStore,
     WorkspaceConfigLoader,
     WorkspaceSpec,
+    generate_strong_pin,
     parse_workspace_flag,
     resolve_ngrok_domain,
     resolve_pin,
@@ -77,40 +83,63 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_opt(cli_val: object, saved: dict[str, object], key: str, default: object) -> object:
+    if cli_val is not None:
+        return cli_val
+    if key in saved:
+        return saved[key]
+    return default
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     cfg_path, cli_ws = _build_workspaces_map(args)
     if cfg_path is not None and not cfg_path.is_file():
         raise ConfigError(f"Config file not found: '{cfg_path}'")
 
-    pin, generated_pin = resolve_pin(args.pin)
-    public_url = resolve_public_url(args.public_url)
-    ngrok_domain = resolve_ngrok_domain(getattr(args, "ngrok_domain", None))
     state_dir = resolve_state_dir(args.state_dir)
+    ephemeral_tokens = bool(args.ephemeral_tokens)
+    settings_store = SettingsStore(None if ephemeral_tokens else state_dir)
+    saved = settings_store.get_settings()
+
+    saved_pin = str(saved.get("pin") or "") or None
+    pin, generated_pin = resolve_pin(args.pin, saved_pin=saved_pin)
+    if generated_pin and not ephemeral_tokens:
+        settings_store.set("pin", pin)
+
+    public_url = resolve_public_url(args.public_url, saved_url=str(saved.get("public_url") or ""))
+    ngrok_domain = resolve_ngrok_domain(
+        getattr(args, "ngrok_domain", None),
+        saved_domain=str(saved.get("ngrok_domain") or ""),
+    )
+
+    env_port_raw = os.environ.get("FOLDERPASS_PORT", "").strip()
+    env_port = int(env_port_raw) if env_port_raw.isdigit() else None
+    eff_port = args.port if args.port is not None else (env_port if env_port is not None else saved.get("port", DEFAULT_PORT))
 
     settings = ServerSettings(
         config_path=cfg_path,
         cli_workspaces=cli_ws,
-        host=args.host,
-        port=int(args.port),
+        host=str(_resolve_opt(args.host, saved, "host", DEFAULT_HOST)),
+        port=int(eff_port),
         pin=pin,
         public_url=public_url,
         ngrok_domain=ngrok_domain,
         state_dir=state_dir,
-        allow_unsafe=bool(args.allow_unsafe),
-        allow_sudo=bool(args.allow_sudo),
-        sudo_approval_timeout=int(args.sudo_approval_timeout),
-        sudo_deny_cooldown=int(args.sudo_deny_cooldown),
-        max_batch_chars=int(args.max_batch_chars),
-        redact_secrets=not bool(args.no_redact),
-        enable_snapshots=not bool(args.no_snapshots),
-        max_snapshots=int(args.max_snapshots),
-        ephemeral_tokens=bool(args.ephemeral_tokens),
-        show_paths_on_auth=bool(args.show_paths_on_auth),
-        verbose_http=bool(args.verbose_http),
-        trust_tools=bool(args.trust_tools),
+        allow_unsafe=bool(_resolve_opt(args.allow_unsafe, saved, "allow_unsafe", False)),
+        allow_sudo=bool(_resolve_opt(args.allow_sudo, saved, "allow_sudo", False)),
+        sudo_approval_timeout=int(_resolve_opt(args.sudo_approval_timeout, saved, "sudo_approval_timeout", 60)),
+        sudo_deny_cooldown=int(_resolve_opt(args.sudo_deny_cooldown, saved, "sudo_deny_cooldown", 20)),
+        max_batch_chars=int(_resolve_opt(args.max_batch_chars, saved, "max_batch_chars", 80_000)),
+        redact_secrets=bool(_resolve_opt(args.redact_secrets, saved, "redact_secrets", True)),
+        enable_snapshots=bool(_resolve_opt(args.enable_snapshots, saved, "enable_snapshots", True)),
+        max_snapshots=int(_resolve_opt(args.max_snapshots, saved, "max_snapshots", 200)),
+        ephemeral_tokens=ephemeral_tokens,
+        show_paths_on_auth=bool(_resolve_opt(args.show_paths_on_auth, saved, "show_paths_on_auth", False)),
+        verbose_http=bool(_resolve_opt(args.verbose_http, saved, "verbose_http", False)),
+        trust_tools=bool(_resolve_opt(args.trust_tools, saved, "trust_tools", False)),
     )
 
-    ctx = FolderPassContext(settings)
+    ctx = FolderPassContext(settings, settings_store=settings_store)
     workspaces, _ = ctx.config_loader.load()
     if not workspaces:
         raise ConfigError("No workspaces configured. Run 'folderpass init' or pass --config / --workspace.")
@@ -149,6 +178,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             allow_sudo=settings.allow_sudo,
             redact_secrets=settings.redact_secrets,
             enable_snapshots=settings.enable_snapshots,
+            settings_getter_callback=ctx.get_settings_snapshot,
+            setting_update_callback=ctx.update_setting,
+            generate_pin_callback=ctx.generate_and_set_pin,
             exposure_manager=ctx.exposure,
             health_tracker=ctx.health,
         )
@@ -200,8 +232,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"Auth PIN (once) : {pin}", flush=True)
     elif args.pin:
         print("Auth PIN        : [provided via --pin]", flush=True)
-    else:
+    elif os.environ.get("FOLDERPASS_PIN") or os.environ.get("MCP_PIN"):
         print("Auth PIN        : [provided via environment]", flush=True)
+    else:
+        print(f"Auth PIN        : [loaded from {state_dir / 'settings.json'}]", flush=True)
     for alias in sorted(workspaces):
         spec = workspaces[alias]
         status = "ok" if spec.path.is_dir() else "MISSING"
@@ -439,10 +473,111 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             extra += f" redacted={rec['redactions']}"
         if rec.get("snapshot_id"):
             extra += f" snap={rec['snapshot_id']}"
+        if rec.get("key"):
+            extra += f" {rec['key']}={rec.get('value')!r}"
         if rec.get("error"):
             extra += f" err={rec['error']}"
         print(f"{rec.get('ts', '')}  [{status}]  {tool:18s}  {target}{extra}".rstrip())
     return 0
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args.state_dir)
+    store = SettingsStore(state_dir)
+    action = getattr(args, "config_action", None) or "show"
+    show_secrets = bool(getattr(args, "show_secrets", False))
+
+    if action == "show":
+        saved = store.get_settings()
+        autorun = store.get_autorun()
+        if bool(getattr(args, "as_json", False)):
+            effective: dict[str, object] = {}
+            for spec in EDITABLE_SETTINGS:
+                val = saved.get(spec.key, spec.default)
+                if spec.value_type == "secret" and val and not show_secrets:
+                    val = "••••••••"
+                effective[spec.key] = val
+            payload = {
+                "settings_file": str(store.path),
+                "autorun": autorun if autorun is not None else [],
+                "settings": effective,
+                "saved_keys": sorted(saved.keys()),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        print(f"Settings file : {store.path}")
+        auto_txt = ", ".join(autorun) if autorun else ("(not set)" if autorun is None else "(none)")
+        print(f"autorun       : {auto_txt}")
+        print("")
+        for spec in EDITABLE_SETTINGS:
+            is_saved = spec.key in saved
+            val = saved.get(spec.key, spec.default)
+            if spec.value_type == "secret":
+                disp = str(val) if (val and show_secrets) else ("••••••••" if val else "(auto on first serve)")
+            elif spec.key == "allow_unsafe":
+                disp = "FULL (true)" if bool(val) else "SAFE (false)"
+            elif spec.value_type == "bool":
+                disp = "ON (true)" if bool(val) else "OFF (false)"
+            elif val == "":
+                disp = "(dynamic)" if spec.key == "ngrok_domain" else "(none)"
+            else:
+                disp = str(val)
+            src = "saved" if is_saved else "default"
+            print(f"  {spec.key:<22}  {disp:<28}  [{src}]")
+        return 0
+
+    if action == "set":
+        raw_key = str(args.key or "").strip().lower()
+        raw_val = str(args.value if args.value is not None else "")
+        if raw_key == "autorun":
+            cleaned_raw = raw_val.strip().lower()
+            if cleaned_raw in ("", "none", "off", "clear"):
+                saved_auto = store.set_autorun([])
+            else:
+                avail = list_exposure_providers()
+                items = [p.strip().lower() for p in raw_val.split(",") if p.strip()]
+                for prov in items:
+                    if prov not in avail:
+                        raise ConfigError(f"Unknown exposure provider '{prov}'. Available: {', '.join(avail)}")
+                saved_auto = store.set_autorun(items)
+            print(f"Saved autorun = {', '.join(saved_auto) if saved_auto else '(none)'} -> {store.path}")
+            return 0
+
+        key, val = store.set(raw_key, raw_val)
+        spec = SETTINGS_BY_KEY[key]
+        disp = "••••••••" if (spec.value_type == "secret" and not show_secrets) else (repr(val) if val == "" else str(val))
+        note = " (takes effect on next restart)" if spec.restart_required else ""
+        print(f"Saved {key} = {disp}{note} -> {store.path}")
+        return 0
+
+    if action == "unset":
+        raw_key = str(args.key or "").strip().lower()
+        if raw_key == "autorun":
+            store.set_autorun([])
+            print(f"Cleared autorun -> {store.path}")
+            return 0
+        key = store.unset(raw_key)
+        print(f"Unset {key} (reverted to default) -> {store.path}")
+        return 0
+
+    if action == "generate-pin":
+        new_pin = generate_strong_pin(16)
+        store.set("pin", new_pin)
+        if show_secrets:
+            print(f"Generated & saved Auth PIN: {new_pin}")
+        else:
+            print(f"Generated & saved new 16-char Auth PIN -> {store.path} (pass --show-secrets to print)")
+        return 0
+
+    if action == "reset":
+        include_auto = bool(getattr(args, "include_autorun", False))
+        store.reset(include_autorun=include_auto)
+        extra = " (including autorun)" if include_auto else ""
+        print(f"Reset saved settings{extra} -> {store.path}")
+        return 0
+
+    raise ConfigError(f"Unknown config action '{action}'")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -462,54 +597,98 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Start the local Streamable HTTP MCP server")
     p_serve.add_argument("--config", "-c", default=None, help="Path to workspaces.json")
     p_serve.add_argument("--workspace", "-w", action="append", help="Mount alias=/path[:ro|rw] (repeatable)")
-    p_serve.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
-    p_serve.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Listen port (default: {DEFAULT_PORT})")
-    p_serve.add_argument("--pin", default=None, help="Override auth PIN (or set FOLDERPASS_PIN / MCP_PIN)")
+    p_serve.add_argument("--host", default=None, help=f"Bind address (default: saved setting or {DEFAULT_HOST})")
+    p_serve.add_argument("--port", type=int, default=None, help=f"Listen port (default: saved setting or {DEFAULT_PORT})")
+    p_serve.add_argument("--pin", default=None, help="Override auth PIN (or set FOLDERPASS_PIN / MCP_PIN / saved settings.json)")
     p_serve.add_argument("--public-url", default=None, help="External public HTTPS origin (or FOLDERPASS_PUBLIC_URL)")
     p_serve.add_argument(
         "--ngrok-domain",
         default=None,
         help="Optional static ngrok domain for the managed ngrok exposure (or NGROK_DOMAIN)",
     )
-    p_serve.add_argument("--state-dir", default=None, help="Directory for snapshots, audit log, and tokens")
-    p_serve.add_argument("--ephemeral-tokens", action="store_true", help="Keep OAuth tokens in RAM only")
-    p_serve.add_argument("--allow-unsafe", action="store_true", help="Enable delete_path, download_url_to_file, run_command")
+    p_serve.add_argument("--state-dir", default=None, help="Directory for settings, snapshots, audit log, and tokens")
+    p_serve.add_argument("--ephemeral-tokens", action="store_true", help="Keep OAuth tokens and settings changes in RAM only")
+    p_serve.add_argument("--allow-unsafe", dest="allow_unsafe", action="store_true", default=None, help="Enable delete_path, download_url_to_file, run_command")
+    p_serve.add_argument("--safe-mode", dest="allow_unsafe", action="store_false", help="Force safe mode (overrides saved allow_unsafe)")
     p_serve.add_argument(
         "--allow-sudo",
+        dest="allow_sudo",
         action="store_true",
+        default=None,
         help="Enable run_sudo_command (requires interactive native desktop approval + OS auth popup for every call)",
     )
+    p_serve.add_argument("--no-sudo", dest="allow_sudo", action="store_false", help="Disable run_sudo_command (overrides saved allow_sudo)")
     p_serve.add_argument(
         "--sudo-approval-timeout",
         type=int,
-        default=60,
+        default=None,
         help="Seconds before desktop sudo approval dialog auto-denies (default: 60)",
     )
     p_serve.add_argument(
         "--sudo-deny-cooldown",
         type=int,
-        default=20,
+        default=None,
         help="Cooldown seconds after a denied/cancelled sudo prompt (default: 20)",
     )
     p_serve.add_argument(
         "--max-batch-chars",
         type=int,
-        default=80000,
+        default=None,
         help="Default max outbound response characters for batch_ops (default: 80000, max: 160000)",
     )
-    p_serve.add_argument("--no-redact", action="store_true", help="Disable outbound Secret Shield redaction")
-    p_serve.add_argument("--no-snapshots", action="store_true", help="Disable pre-edit shadow snapshots")
-    p_serve.add_argument("--verbose-http", action="store_true", help="Also print routine /mcp HTTP request lines")
-    p_serve.add_argument("--trust-tools", action="store_true", help="Mark tool annotations readOnly/non-destructive so web clients skip confirmation popups")
+    p_serve.add_argument("--no-redact", dest="redact_secrets", action="store_false", default=None, help="Disable outbound Secret Shield redaction")
+    p_serve.add_argument("--redact", dest="redact_secrets", action="store_true", help="Enable outbound Secret Shield redaction")
+    p_serve.add_argument("--no-snapshots", dest="enable_snapshots", action="store_false", default=None, help="Disable pre-edit shadow snapshots")
+    p_serve.add_argument("--snapshots", dest="enable_snapshots", action="store_true", help="Enable pre-edit shadow snapshots")
+    p_serve.add_argument("--verbose-http", dest="verbose_http", action="store_true", default=None, help="Also print routine /mcp HTTP request lines")
+    p_serve.add_argument("--no-verbose-http", dest="verbose_http", action="store_false", help="Hide routine /mcp HTTP request lines")
+    p_serve.add_argument("--trust-tools", dest="trust_tools", action="store_true", default=None, help="Mark tool annotations readOnly/non-destructive so web clients skip confirmation popups")
+    p_serve.add_argument("--no-trust-tools", dest="trust_tools", action="store_false", help="Restore standard MCP tool annotations")
     p_serve.add_argument("--tui", action="store_true", help="Launch interactive mouse-clickable terminal UI (click ▸/▾ to collapse/expand, click files to open)")
     p_serve.add_argument(
         "--expose",
         default=None,
         help=f"Auto-start side-by-side dynamic exposure(s), comma-separated ({', '.join(list_exposure_providers())})",
     )
-    p_serve.add_argument("--max-snapshots", type=int, default=200, help="Maximum retained snapshots (default: 200)")
-    p_serve.add_argument("--show-paths-on-auth", action="store_true", help="Show absolute host paths on /authorize page")
+    p_serve.add_argument("--max-snapshots", type=int, default=None, help="Maximum retained snapshots (default: 200)")
+    p_serve.add_argument("--show-paths-on-auth", dest="show_paths_on_auth", action="store_true", default=None, help="Show absolute host paths on /authorize page")
+    p_serve.add_argument("--no-show-paths-on-auth", dest="show_paths_on_auth", action="store_false", help="Hide absolute host paths on /authorize page")
     p_serve.set_defaults(func=_cmd_serve)
+
+    p_cfg = sub.add_parser("config", help="View or edit persistent FolderPass settings (PIN, ngrok domain, mode, sudo, etc.)")
+    p_cfg.add_argument("--state-dir", default=None, help="State directory holding settings.json")
+    p_cfg.add_argument("--show-secrets", action="store_true", help="Print Auth PIN in plaintext instead of masking")
+    p_cfg.add_argument("--json", dest="as_json", action="store_true", help="Output effective config as JSON (for `config show`)")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=False)
+
+    p_cfg_show = cfg_sub.add_parser("show", help="Show all effective settings and whether each is saved or default")
+    p_cfg_show.add_argument("--state-dir", default=None, help="State directory holding settings.json")
+    p_cfg_show.add_argument("--show-secrets", action="store_true", help="Print Auth PIN in plaintext")
+    p_cfg_show.add_argument("--json", dest="as_json", action="store_true", help="Output effective config as JSON")
+    p_cfg_show.set_defaults(func=_cmd_config)
+
+    p_cfg_set = cfg_sub.add_parser("set", help="Set and persist a setting (e.g. pin, ngrok-domain, mode, sudo, shield, snapshots, autorun)")
+    p_cfg_set.add_argument("key", help="Setting name or alias (e.g. pin, ngrok-domain, mode, sudo, shield, snapshots, autorun)")
+    p_cfg_set.add_argument("value", help="New value (use empty string '' to clear optional domains/URLs)")
+    p_cfg_set.add_argument("--state-dir", default=None, help="State directory holding settings.json")
+    p_cfg_set.add_argument("--show-secrets", action="store_true", help="Echo secret value instead of masking")
+    p_cfg_set.set_defaults(func=_cmd_config)
+
+    p_cfg_unset = cfg_sub.add_parser("unset", help="Remove a saved setting override so it reverts to its default")
+    p_cfg_unset.add_argument("key", help="Setting name or alias")
+    p_cfg_unset.add_argument("--state-dir", default=None, help="State directory holding settings.json")
+    p_cfg_unset.set_defaults(func=_cmd_config)
+
+    p_cfg_gen = cfg_sub.add_parser("generate-pin", help="Generate and save a fresh 16-char strong Auth PIN")
+    p_cfg_gen.add_argument("--state-dir", default=None, help="State directory holding settings.json")
+    p_cfg_gen.add_argument("--show-secrets", action="store_true", help="Print the newly generated PIN")
+    p_cfg_gen.set_defaults(func=_cmd_config)
+
+    p_cfg_reset = cfg_sub.add_parser("reset", help="Reset saved server settings back to defaults")
+    p_cfg_reset.add_argument("--include-autorun", action="store_true", help="Also clear saved exposure autorun preferences")
+    p_cfg_reset.add_argument("--state-dir", default=None, help="State directory holding settings.json")
+    p_cfg_reset.set_defaults(func=_cmd_config)
+    p_cfg.set_defaults(func=_cmd_config)
 
     p_doc = sub.add_parser("doctor", help="Check config, chunked decoder, and local/public MCP endpoints")
     p_doc.add_argument("--config", "-c", default=None, help="Path to workspaces.json")

@@ -40,6 +40,8 @@ class AuditLogger:
         payload_bytes: int = 0,
         provider: str = "",
         host: str = "",
+        key: str = "",
+        value: Any = None,
     ) -> None:
         record: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -66,6 +68,10 @@ class AuditLogger:
             record["provider"] = provider[:64]
         if host:
             record["host"] = host[:255]
+        if key:
+            record["key"] = key[:64]
+        if value is not None:
+            record["value"] = value if isinstance(value, (bool, int, float)) else str(value)[:240]
         if decision:
             record["decision"] = decision
         if reason:

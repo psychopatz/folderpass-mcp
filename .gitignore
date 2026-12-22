@@ -16,16 +16,24 @@ node_modules/
 
 # Local config, credentials & runtime state
 .folderpass/
+.folderpass-state/
 .folderpass-pin
 workspaces.json
+settings.json
+settings.*.json
+.settings.*.tmp
 tokens.json
+.tokens.*.tmp
 audit.jsonl
+snapshots/
 .env
 .env.*
 !.env.example
 *.env
 *.pem
 *.key
+*.secrets
+secrets.json
 credentials.json
 ngrok.yml
 

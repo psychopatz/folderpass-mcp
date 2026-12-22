@@ -27,12 +27,14 @@ from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 from .audit import AuditLogger
+from .config import SettingsStore
 from .oauth import OAuthStore
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.IGNORECASE)
 _NGROK_URL_RE = re.compile(r"\burl=(https://[^\s\"']+)", re.IGNORECASE)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEFAULT_PROVIDER_ORDER = ("ngrok", "cloudflare", "local")
+SUPERASSISTANT_SEARCH_URL = "https://www.google.com/search?q=MCP+SuperAssistant+github"
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any], timeout_sec: float = 2.0) -> None:
@@ -226,6 +228,8 @@ class TunnelProvider(ABC):
     label: str = ""
     auth_mode: str = "header"  # "oauth" (PIN/OAuth 2.1) | "header" (Bearer) | "path" (/local/<token>/mcp)
     supports_rotate: bool = True
+    helper_url: str = ""
+    helper_label: str = ""
 
     @abstractmethod
     def check_available(self) -> tuple[bool, str]:
@@ -573,6 +577,8 @@ class LocalLoopbackProvider(TunnelProvider):
     label = "Local/LAN"
     auth_mode = "path"
     supports_rotate = True
+    helper_url = SUPERASSISTANT_SEARCH_URL
+    helper_label = "MCP SuperAssistant"
 
     def __init__(self) -> None:
         self._lan_listener_factory: Callable[[str, int], tuple[Callable[[], None], Callable[[], bool]]] | None = None
@@ -667,6 +673,8 @@ class ExposureSnapshot:
     error: str = ""
     generation: int = 0
     auto_copy: bool = True
+    helper_url: str = ""
+    helper_label: str = ""
 
     @property
     def is_active(self) -> bool:
@@ -695,6 +703,7 @@ class ExposureManager:
         oauth_store: OAuthStore,
         audit_logger: AuditLogger | None = None,
         state_dir: Path | None = None,
+        settings_store: SettingsStore | None = None,
         default_provider: str = "cloudflare",
         managed_providers: Sequence[str] | None = None,
         default_autorun: Sequence[str] = (),
@@ -708,7 +717,8 @@ class ExposureManager:
         self._oauth = oauth_store
         self._audit = audit_logger
         self._state_dir = state_dir
-        self._settings_path = (state_dir / "settings.json") if state_dir is not None else None
+        self._settings_store = settings_store if settings_store is not None else SettingsStore(state_dir)
+        self._settings_path = self._settings_store.path
         self._default_provider = str(default_provider or "cloudflare").strip().lower()
         self._ngrok_domain = _normalize_domain(ngrok_domain)
         self._startup_timeout_sec = float(startup_timeout_sec)
@@ -733,21 +743,10 @@ class ExposureManager:
             self._ensure_slot_locked(prov_name)
 
     def _load_preferences_locked(self, default_autorun: Sequence[str]) -> None:
-        loaded = False
-        if self._settings_path is not None and self._settings_path.is_file():
-            try:
-                raw = json.loads(self._settings_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and isinstance(raw.get("autorun"), list):
-                    self._autorun = {
-                        str(item).strip().lower()
-                        for item in raw["autorun"]
-                        if isinstance(item, str) and str(item).strip()
-                    }
-                    loaded = True
-            except (OSError, json.JSONDecodeError):
-                loaded = False
-
-        if not loaded:
+        saved_auto = self._settings_store.get_autorun()
+        if saved_auto is not None:
+            self._autorun = set(saved_auto)
+        else:
             self._autorun = {
                 str(item).strip().lower()
                 for item in default_autorun
@@ -755,49 +754,29 @@ class ExposureManager:
             }
 
     def _save_preferences_locked(self) -> None:
-        if self._settings_path is None or self._state_dir is None:
-            return
-        self._state_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self._state_dir, 0o700)
-        except OSError:
-            pass
-
         ordered_auto = [p for p in self._provider_order if p in self._autorun]
         for extra in sorted(self._autorun):
             if extra not in ordered_auto:
                 ordered_auto.append(extra)
-        payload = {"autorun": ordered_auto}
-        raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        tmp = self._settings_path.parent / f".settings.{secrets.token_hex(6)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self._settings_path)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        self._settings_store.set_autorun(ordered_auto)
 
-    def _resolve_meta(self, provider_name: str) -> tuple[str, str, bool]:
+    def _resolve_meta(self, provider_name: str) -> tuple[str, str, bool, str, str]:
         try:
             prov = self._provider_factory(provider_name)
             label = prov.label or provider_name.capitalize()
             auth_mode = getattr(prov, "auth_mode", "header") or "header"
             supports_rotate = bool(getattr(prov, "supports_rotate", True))
-            return label, auth_mode, supports_rotate
+            helper_url = str(getattr(prov, "helper_url", "") or "")
+            helper_label = str(getattr(prov, "helper_label", "") or "")
+            return label, auth_mode, supports_rotate, helper_url, helper_label
         except Exception:
-            return (provider_name.capitalize() or "Tunnel"), "header", True
+            return (provider_name.capitalize() or "Tunnel"), "header", True, "", ""
 
     def _ensure_slot_locked(self, provider_name: str) -> _ExposureSlot:
         key = str(provider_name or self._default_provider).strip().lower()
         slot = self._slots.get(key)
         if slot is None:
-            label, auth_mode, supports_rotate = self._resolve_meta(key)
+            label, auth_mode, supports_rotate, helper_url, helper_label = self._resolve_meta(key)
             slot = _ExposureSlot(
                 provider=key,
                 snapshot=ExposureSnapshot(
@@ -807,6 +786,8 @@ class ExposureManager:
                     auth_mode=auth_mode,
                     supports_rotate=supports_rotate,
                     autorun=(key in self._autorun),
+                    helper_url=helper_url,
+                    helper_label=helper_label,
                 ),
             )
             self._slots[key] = slot
@@ -821,6 +802,17 @@ class ExposureManager:
     def set_ngrok_domain(self, domain: str) -> None:
         with self._lock:
             self._ngrok_domain = _normalize_domain(domain)
+
+    def restart_if_active(self, provider: str, *, wait: bool = False) -> ExposureSnapshot | None:
+        """Restart a provider slot only if it is currently active or starting."""
+        key = str(provider or "").strip().lower()
+        with self._lock:
+            slot = self._ensure_slot_locked(key)
+            is_running = slot.snapshot.state in ("active", "starting")
+        if not is_running:
+            return None
+        self.revoke(key, forget_saved=False)
+        return self.enable(key, wait=wait, auto_copy=False)
 
     def providers(self) -> list[str]:
         with self._lock:
@@ -861,6 +853,8 @@ class ExposureManager:
                 error=cur.error,
                 generation=cur.generation,
                 auto_copy=cur.auto_copy,
+                helper_url=cur.helper_url,
+                helper_label=cur.helper_label,
             )
             slot.snapshot = updated
         self._notify(updated, "autorun_changed")
@@ -914,6 +908,8 @@ class ExposureManager:
                 autorun=(snap.provider in self._autorun),
                 error="Tunnel disconnected unexpectedly",
                 generation=snap.generation,
+                helper_url=snap.helper_url,
+                helper_label=snap.helper_label,
             )
             slot.snapshot = snap
         return snap
@@ -984,6 +980,8 @@ class ExposureManager:
                     error=str(exc),
                     generation=slot.generation,
                     auto_copy=auto_copy,
+                    helper_url=slot.snapshot.helper_url,
+                    helper_label=slot.snapshot.helper_label,
                 )
                 slot.snapshot = snap
             self._notify(snap, "error")
@@ -992,6 +990,8 @@ class ExposureManager:
         label = prov_obj.label or prov_name.capitalize()
         auth_mode = getattr(prov_obj, "auth_mode", "header") or "header"
         supports_rotate = bool(getattr(prov_obj, "supports_rotate", True))
+        helper_url = str(getattr(prov_obj, "helper_url", "") or "")
+        helper_label = str(getattr(prov_obj, "helper_label", "") or "")
         old_handle: TunnelHandle | None = None
 
         with self._lock:
@@ -1016,6 +1016,8 @@ class ExposureManager:
                     autorun=(prov_name in self._autorun),
                     generation=gen,
                     auto_copy=auto_copy,
+                    helper_url=helper_url,
+                    helper_label=helper_label,
                 )
                 slot.snapshot = snap
                 worker = threading.Thread(
@@ -1050,6 +1052,8 @@ class ExposureManager:
         label = prov_obj.label or prov_name.capitalize()
         auth_mode = getattr(prov_obj, "auth_mode", "header") or "header"
         supports_rotate = bool(getattr(prov_obj, "supports_rotate", True))
+        helper_url = str(getattr(prov_obj, "helper_url", "") or "")
+        helper_label = str(getattr(prov_obj, "helper_label", "") or "")
         try:
             handle = prov_obj.start(
                 self._local_url,
@@ -1073,6 +1077,8 @@ class ExposureManager:
                         error=err_msg,
                         generation=gen,
                         auto_copy=auto_copy,
+                        helper_url=helper_url,
+                        helper_label=helper_label,
                     )
                     slot.snapshot = snap
                     slot.cancel_event = None
@@ -1127,6 +1133,8 @@ class ExposureManager:
                     token=token,
                     generation=gen,
                     auto_copy=auto_copy,
+                    helper_url=helper_url,
+                    helper_label=helper_label,
                 )
                 slot.snapshot = snap_active
 
@@ -1161,6 +1169,8 @@ class ExposureManager:
             prev_label = slot.snapshot.label or self._resolve_meta(target_provider)[0]
             prev_auth_mode = slot.snapshot.auth_mode
             prev_supports_rotate = slot.snapshot.supports_rotate
+            prev_helper_url = slot.snapshot.helper_url
+            prev_helper_label = slot.snapshot.helper_label
             was_live = slot.snapshot.state in ("starting", "active", "error")
             prev_host = slot.snapshot.host
             slot.generation += 1
@@ -1176,6 +1186,8 @@ class ExposureManager:
                 supports_rotate=prev_supports_rotate,
                 autorun=(target_provider in self._autorun),
                 generation=gen,
+                helper_url=prev_helper_url,
+                helper_label=prev_helper_label,
             )
             slot.snapshot = snap
 

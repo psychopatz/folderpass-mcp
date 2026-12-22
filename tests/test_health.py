@@ -280,6 +280,31 @@ class CleanFeedAndFooterIntegrationTests(unittest.TestCase):
         self.assertEqual(root_json["health"]["channels"][0]["tool_calls"], 1)
         self.assertNotIn(loc.token, raw_root.decode("utf-8"))
 
+        # 8) OAuth 401 discovery/session-close probes and HTTP-200 tool-level isError do NOT flip channel to ERR
+        st_401, _, _ = self._request("POST", "/mcp", body="{}", headers={"Content-Type": "application/json"})
+        self.assertEqual(st_401, 401)
+        st_del, _, _ = self._request("DELETE", "/mcp")
+        self.assertEqual(st_del, 401)
+        self.assertNotIn("error", [s.status for s in self.ctx.health.snapshots()])
+
+        st_tool_err, _, _ = self._request(
+            "POST",
+            local_path,
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"workspace": "proj", "path": "does_not_exist.txt"}},
+                }
+            ),
+            headers=ext_headers,
+        )
+        self.assertEqual(st_tool_err, 200)
+        loc_health = next(s for s in self.ctx.health.snapshots() if s.channel_id == "local")
+        self.assertEqual(loc_health.status, "healthy")
+        self.assertEqual(loc_health.last_error, "")
+
 
 if __name__ == "__main__":
     unittest.main()

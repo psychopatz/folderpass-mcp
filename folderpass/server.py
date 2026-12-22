@@ -18,7 +18,15 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import DEFAULT_PROTOCOL_VERSION, SERVER_NAME, __version__
 from .audit import AuditLogger
-from .config import ServerSettings, WorkspaceConfigLoader
+from .config import (
+    EDITABLE_SETTINGS,
+    SETTINGS_BY_KEY,
+    ServerSettings,
+    SettingsStore,
+    WorkspaceConfigLoader,
+    generate_strong_pin,
+    parse_setting_value,
+)
 from .console import TerminalActivityLogger
 from .elevation import NativeElevator
 from .exposure import ExposureManager
@@ -174,8 +182,14 @@ def decode_chunked_stream(stream: BinaryIO, max_bytes: int = MAX_REQUEST_BYTES) 
 class FolderPassContext:
     """Shared runtime services for a FolderPass server instance."""
 
-    def __init__(self, settings: ServerSettings) -> None:
+    def __init__(self, settings: ServerSettings, *, settings_store: SettingsStore | None = None) -> None:
         self.settings = settings
+        self._settings_lock = threading.RLock()
+        self.settings_store = (
+            settings_store
+            if settings_store is not None
+            else SettingsStore(None if settings.ephemeral_tokens else settings.state_dir)
+        )
         self.config_loader = WorkspaceConfigLoader(
             config_path=settings.config_path,
             static_workspaces=settings.cli_workspaces,
@@ -201,6 +215,7 @@ class FolderPassContext:
             oauth_store=self.oauth,
             audit_logger=self.audit,
             state_dir=None if settings.ephemeral_tokens else settings.state_dir,
+            settings_store=self.settings_store,
             default_autorun=default_auto,
             ngrok_domain=settings.ngrok_domain,
             lan_listener_factory=self._start_lan_listener,
@@ -223,6 +238,75 @@ class FolderPassContext:
             mcp_bridge=self.mcp_bridge,
             max_batch_chars=settings.max_batch_chars,
         )
+
+    def get_settings_snapshot(self) -> dict[str, Any]:
+        """Return current effective values for all editable FolderPass settings."""
+        with self._settings_lock:
+            return {spec.key: getattr(self.settings, spec.key) for spec in EDITABLE_SETTINGS}
+
+    def update_setting(self, raw_key: str, raw_value: Any, *, persist: bool = True) -> dict[str, Any]:
+        """Validate, persist, and hot-apply a FolderPass runtime setting."""
+        key, value = parse_setting_value(raw_key, raw_value)
+        spec = SETTINGS_BY_KEY[key]
+        note = ""
+        restart_ngrok = False
+
+        with self._settings_lock:
+            prev_val = getattr(self.settings, key)
+            setattr(self.settings, key, value)
+
+            if key == "allow_unsafe":
+                self.tools.allow_unsafe = bool(value)
+            elif key == "allow_sudo":
+                self.tools.allow_sudo = bool(value)
+            elif key == "redact_secrets":
+                self.redactor.enabled = bool(value)
+            elif key == "enable_snapshots":
+                self.snapshots.enabled = bool(value)
+            elif key == "max_snapshots":
+                self.snapshots.max_snapshots = max(1, int(value))
+            elif key == "trust_tools":
+                self.tools.trust_tools = bool(value)
+            elif key == "max_batch_chars":
+                self.tools.max_batch_chars = int(value)
+            elif key == "sudo_approval_timeout":
+                self.elevator.approval_timeout_sec = max(10, min(int(value), 300))
+            elif key == "sudo_deny_cooldown":
+                self.elevator.deny_cooldown_sec = max(0.0, float(value))
+            elif key == "pin":
+                self.oauth.update_pin(str(value))
+                if prev_val != value:
+                    note = "OAuth sessions cleared"
+            elif key == "ngrok_domain":
+                self.exposure.set_ngrok_domain(str(value))
+                if prev_val != value:
+                    ng_snap = self.exposure.snapshot("ngrok")
+                    if ng_snap.state in ("active", "starting"):
+                        restart_ngrok = True
+                        note = "restarting ngrok"
+            elif spec.restart_required:
+                note = "applies on restart"
+
+            if persist and not self.settings.ephemeral_tokens:
+                self.settings_store.set(key, value)
+
+        if restart_ngrok:
+            self.exposure.restart_if_active("ngrok", wait=False)
+
+        audit_val = "<redacted>" if spec.value_type == "secret" else value
+        self.audit.log("settings_updated", ok=True, key=key, value=audit_val)
+        return {
+            "key": key,
+            "label": spec.label,
+            "value": value,
+            "restart_required": spec.restart_required,
+            "note": note,
+        }
+
+    def generate_and_set_pin(self, *, persist: bool = True) -> dict[str, Any]:
+        """Generate a fresh strong CSPRNG PIN, apply live, and persist."""
+        new_pin = generate_strong_pin(16)
+        return self.update_setting("pin", new_pin, persist=persist)
 
     def _start_lan_listener(self, lan_ip: str, port: int) -> tuple[Any, Any]:
         """Spin up an on-demand secondary HTTP listener bound to the private LAN IP."""
@@ -343,13 +427,18 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             elif method == "GET" and status == "405":
                 is_noise = True
                 self.ctx.health.record(ident, method="GET probe", status_code=405, ok=True, quiet=True)
-            elif method == "DELETE" and status == "200":
+            elif method == "DELETE" and status in ("200", "401"):
                 is_noise = True
-                self.ctx.health.record(ident, method="DELETE", status_code=200, ok=True, quiet=True)
+                if status == "200":
+                    self.ctx.health.record(ident, method="DELETE", status_code=200, ok=True, quiet=True)
             elif method == "HEAD" and status == "200":
                 is_noise = True
                 self.ctx.health.record(ident, method="HEAD", status_code=200, ok=True, quiet=True)
-            elif method == "HEAD" and status == "401":
+            elif status == "401" and (
+                method in ("HEAD", "GET")
+                or not (self.headers.get("Authorization") or "").strip()
+            ):
+                # Routine RFC 9728 OAuth 2.1 discovery / unauthenticated challenge — not a tunnel failure.
                 is_noise = True
             elif status_int >= 400:
                 self.ctx.health.record(
@@ -1133,6 +1222,19 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                 quiet=True,
             )
             self._rpc_logged = True
+            grouped_tools: dict[str, list[str]] = {}
+            for tdef in tools_list:
+                tname = str(tdef.get("name") or "").strip()
+                if not tname:
+                    continue
+                if "__" in tname:
+                    srv_name, orig_name = tname.split("__", 1)
+                    grouped_tools.setdefault(srv_name, []).append(orig_name)
+                else:
+                    grouped_tools.setdefault("folderpass", []).append(tname)
+            tools_preview: list[str] = []
+            for grp_name, names in grouped_tools.items():
+                tools_preview.append(f"{grp_name} ({len(names)}): {', '.join(names)}")
             self.ctx.console.log_rpc_event(
                 "sync",
                 source_label=ident.label,
@@ -1141,6 +1243,7 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
                 meta=f"{int(round(elapsed_ms))}ms",
                 is_noise=not self.ctx.settings.verbose_http,
                 coalesce_key=f"sync:{ident.channel_id}",
+                body_lines=tools_preview,
             )
         elif method == "tools/call":
             tool_name = str(params.get("name") or "")
@@ -1168,14 +1271,15 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             self._logged_tool_call = True
             self._rpc_logged = True
+            # Completed HTTP 200 JSON-RPC proves the tunnel & auth are healthy; tool-level
+            # isError results (e.g. missing file or bad arg) are shown in the feed, not as tunnel ERR.
             self.ctx.health.record(
                 ident,
                 method=f"tools/call:{tool_name}",
                 status_code=200,
-                ok=not is_error,
+                ok=True,
                 duration_ms=elapsed_ms,
                 is_tool_call=True,
-                error=(log_text.splitlines()[0][:120] if is_error and log_text else ""),
             )
             self.ctx.console.log_tool_call(
                 tool_name,

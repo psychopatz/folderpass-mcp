@@ -29,6 +29,10 @@ import threading
 import time
 import tty
 from typing import Any, Callable
+import webbrowser
+
+from .config import EDITABLE_SETTINGS, SETTINGS_BY_KEY, parse_setting_value
+from .exposure import SUPERASSISTANT_SEARCH_URL
 
 _ALT_ON = "\033[?1049h"
 _ALT_OFF = "\033[?1049l"
@@ -67,6 +71,8 @@ _BG_CHIP_AUTO_OFF = "\033[48;2;36;42;56m\033[38;5;245m"
 _BG_CHIP_DANGER = "\033[48;2;108;32;38m\033[38;5;231m"
 _BG_CHIP_COPY = "\033[48;2;36;46;62m\033[38;5;81m"
 _BG_BANNER = "\033[48;2;20;24;33m"
+_BG_ROW_SEL = "\033[48;2;30;38;56m"
+_BG_EDIT_BOX = "\033[48;2;32;52;84m\033[38;5;231m"
 
 _SGR_MOUSE_RE = re.compile(r"\033\[<(\d+);(\d+);(\d+)([mM])")
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m|\033\]8;;[^\033]*\033\\")
@@ -188,6 +194,36 @@ def _open_file(path: str) -> None:
         pass
 
 
+def _open_url(url: str) -> bool:
+    """Open an HTTP(S) URL in the user's default browser (non-blocking)."""
+    target = str(url or "").strip()
+    if not target:
+        return False
+    try:
+        if sys.platform == "darwin" and shutil.which("open"):
+            subprocess.Popen(
+                ["open", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        if sys.platform.startswith("linux"):
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                return False
+            if shutil.which("xdg-open"):
+                subprocess.Popen(
+                    ["xdg-open", target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+        return bool(webbrowser.open(target, new=2))
+    except Exception:
+        return False
+
+
 @dataclass
 class TuiEvent:
     event_id: int
@@ -258,6 +294,10 @@ class FolderPassTUI:
         redact_secrets: bool = True,
         enable_snapshots: bool = True,
         clipboard_callback: Callable[[str], tuple[bool, str]] | None = None,
+        url_opener_callback: Callable[[str], bool] | None = None,
+        settings_getter_callback: Callable[[], dict[str, Any]] | None = None,
+        setting_update_callback: Callable[[str, Any], dict[str, Any]] | None = None,
+        generate_pin_callback: Callable[[], dict[str, Any]] | None = None,
         exposure_manager: Any | None = None,
         health_tracker: Any | None = None,
     ) -> None:
@@ -275,8 +315,24 @@ class FolderPassTUI:
         self._redact_secrets = bool(redact_secrets)
         self._enable_snapshots = bool(enable_snapshots)
         self._copy_fn = clipboard_callback or _copy_to_clipboard
+        self._open_url_fn = url_opener_callback or _open_url
+        self._settings_getter_cb = settings_getter_callback
+        self._setting_update_cb = setting_update_callback
+        self._generate_pin_cb = generate_pin_callback
         self._exposure = exposure_manager
         self._health = health_tracker
+
+        self._local_settings: dict[str, Any] = {spec.key: spec.default for spec in EDITABLE_SETTINGS}
+        self._local_settings.update(
+            {
+                "allow_unsafe": not self._safe_mode,
+                "allow_sudo": self._allow_sudo,
+                "redact_secrets": self._redact_secrets,
+                "enable_snapshots": self._enable_snapshots,
+                "pin": self._pin_hint,
+                "public_url": self._public_url,
+            }
+        )
 
         self._lock = threading.RLock()
         self._events: deque[TuiEvent] = deque(maxlen=300)
@@ -284,8 +340,13 @@ class FolderPassTUI:
         self._hide_noise = True
         self._show_health = False
         self._show_banner = False
-        self._hub_detail = ""  # "" | "mounts" | "mcps"
+        self._hub_detail = ""  # "" | "mounts" | "mcps" | "settings"
         self._hub_detail_scroll = 0
+        self._settings_cursor = 0
+        self._edit_key = ""
+        self._edit_buf = ""
+        self._edit_pos = 0
+        self._edit_reveal = False
         self._confirm_undo = False
         self._confirm_quit_until = 0.0
         self._confirm_quit_key = "Ctrl+C"
@@ -366,6 +427,8 @@ class FolderPassTUI:
                     target.ts = ev.ts
                     target.summary = ev.summary
                     target.meta = ev.meta
+                    if ev.body_lines:
+                        target.body_lines = ev.body_lines
                     target.repeat_count += 1
                     self._dirty.set()
                     return
@@ -544,6 +607,71 @@ class FolderPassTUI:
             if self._exposure is None or not prov:
                 return
             self._exposure.toggle_autorun(prov)
+        elif base_action == "expose_open_helper":
+            self._confirm_undo = False
+            snap = self._exposure_snapshot(prov)
+            url = str(getattr(snap, "helper_url", "") or "")
+            lbl = str(getattr(snap, "helper_label", "") or "MCP SuperAssistant")
+            if not url and prov == "local":
+                url = SUPERASSISTANT_SEARCH_URL
+            if not url:
+                self._set_status("No download link configured", tone="warn")
+                return
+            if self._open_url_fn(url):
+                self._set_status(f"Opening {lbl} search in browser…", tone="ok", ttl_sec=4.0)
+            else:
+                ok, _via = self._copy_fn(url)
+                self._set_status(
+                    f"Browser unavailable — copied {lbl} URL" if ok else f"Open: {url}",
+                    tone="info" if ok else "warn",
+                    ttl_sec=5.0,
+                )
+        elif base_action == "toggle_setting" and prov:
+            self._confirm_undo = False
+            cur = self._get_current_settings()
+            spec = SETTINGS_BY_KEY.get(prov)
+            if spec is not None and spec.value_type == "bool":
+                self._apply_setting(prov, not bool(cur.get(prov, spec.default)))
+        elif base_action == "select_setting" and prov:
+            self._confirm_undo = False
+            for idx_s, sp in enumerate(EDITABLE_SETTINGS):
+                if sp.key == prov:
+                    self._settings_cursor = idx_s
+                    if sp.value_type == "bool":
+                        cur = self._get_current_settings()
+                        self._apply_setting(sp.key, not bool(cur.get(sp.key, sp.default)))
+                    else:
+                        self._start_edit(sp.key)
+                    break
+        elif base_action == "edit_setting" and prov:
+            self._confirm_undo = False
+            self._start_edit(prov)
+        elif base_action == "clear_setting" and prov:
+            self._confirm_undo = False
+            if prov in ("ngrok_domain", "public_url"):
+                self._cancel_edit()
+                self._apply_setting(prov, "")
+        elif action == "generate_pin":
+            self._confirm_undo = False
+            self._cancel_edit()
+            self._generate_new_pin()
+        elif action == "edit_save":
+            self._confirm_undo = False
+            self._commit_edit()
+        elif action == "edit_cancel":
+            self._confirm_undo = False
+            self._cancel_edit()
+        elif action == "edit_toggle_reveal":
+            self._confirm_undo = False
+            self._edit_reveal = not self._edit_reveal
+        elif action == "open_hub_settings":
+            self._confirm_undo = False
+            self._cancel_edit()
+            self._show_health = False
+            if not self._showing_banner():
+                self._show_banner = True
+            self._hub_detail = "settings"
+            self._hub_detail_scroll = 0
         elif action == "toggle_select":
             self._confirm_undo = False
             self._select_mode = not self._select_mode
@@ -567,10 +695,12 @@ class FolderPassTUI:
             self._hub_detail_scroll = 0
         elif action == "close_hub_detail":
             self._confirm_undo = False
+            self._cancel_edit()
             self._hub_detail = ""
             self._hub_detail_scroll = 0
         elif action == "toggle_banner":
             self._confirm_undo = False
+            self._cancel_edit()
             self._hub_detail = ""
             self._hub_detail_scroll = 0
             if self._visible_event_count() == 0:
@@ -630,8 +760,146 @@ class FolderPassTUI:
                 except Exception as exc:
                     self._set_status(f"Undo failed: {exc}", tone="warn", ttl_sec=4.0)
 
+    def _get_current_settings(self) -> dict[str, Any]:
+        if self._settings_getter_cb is not None:
+            try:
+                data = dict(self._settings_getter_cb() or {})
+                self._sync_cached_flags(data)
+                return data
+            except Exception:
+                pass
+        return dict(self._local_settings)
+
+    def _sync_cached_flags(self, data: dict[str, Any]) -> None:
+        if "allow_unsafe" in data:
+            self._safe_mode = not bool(data["allow_unsafe"])
+        if "allow_sudo" in data:
+            self._allow_sudo = bool(data["allow_sudo"])
+        if "redact_secrets" in data:
+            self._redact_secrets = bool(data["redact_secrets"])
+        if "enable_snapshots" in data:
+            self._enable_snapshots = bool(data["enable_snapshots"])
+        if "pin" in data:
+            self._pin_hint = str(data["pin"] or "")
+        if "public_url" in data:
+            self._public_url = str(data["public_url"] or "").rstrip("/")
+            self._mcp_url = f"{self._public_url}/mcp" if self._public_url else "/mcp"
+
+    def _apply_setting(self, key: str, raw_value: Any) -> bool:
+        try:
+            if self._setting_update_cb is not None:
+                res = dict(self._setting_update_cb(key, raw_value) or {})
+                canon = str(res.get("key") or key)
+                val = res.get("value", raw_value)
+                note = str(res.get("note") or "")
+                self._local_settings[canon] = val
+                self._sync_cached_flags({canon: val})
+            else:
+                canon, val = parse_setting_value(key, raw_value)
+                spec_local = SETTINGS_BY_KEY[canon]
+                note = "applies on restart" if spec_local.restart_required else ""
+                self._local_settings[canon] = val
+                self._sync_cached_flags({canon: val})
+        except Exception as exc:
+            self._set_status(str(exc), tone="warn", ttl_sec=5.0)
+            return False
+
+        spec = SETTINGS_BY_KEY.get(canon)
+        lbl = spec.label if spec is not None else canon
+        if canon == "allow_unsafe":
+            val_txt = "FULL" if val else "SAFE"
+            msg = f"Mode -> {val_txt} (saved)"
+        elif spec is not None and spec.value_type == "bool":
+            msg = f"{lbl} -> {'ON' if val else 'OFF'} (saved)"
+        elif spec is not None and spec.value_type == "secret":
+            msg = f"{lbl} updated (saved)"
+        elif val == "":
+            msg = f"{lbl} cleared (saved)"
+        else:
+            msg = f"{lbl} -> {val} (saved)"
+        if note:
+            msg += f" · {note}"
+        self._set_status(msg, tone="ok", ttl_sec=4.5)
+        return True
+
+    def _generate_new_pin(self) -> None:
+        try:
+            if self._generate_pin_cb is not None:
+                res = dict(self._generate_pin_cb() or {})
+                val = str(res.get("value") or "")
+                note = str(res.get("note") or "")
+            else:
+                from .config import generate_strong_pin
+
+                val = generate_strong_pin(16)
+                note = ""
+            self._local_settings["pin"] = val
+            self._sync_cached_flags({"pin": val})
+            ok_clip, _via = self._copy_fn(val)
+            msg = "Generated new PIN & copied" if ok_clip else "Generated new PIN (saved)"
+            if note:
+                msg += f" · {note}"
+            self._set_status(msg, tone="ok", ttl_sec=5.0)
+        except Exception as exc:
+            self._set_status(f"PIN generation failed: {exc}", tone="warn", ttl_sec=4.5)
+
+    def _start_edit(self, key: str) -> None:
+        spec = SETTINGS_BY_KEY.get(key)
+        if spec is None or spec.value_type == "bool":
+            return
+        for idx_s, sp in enumerate(EDITABLE_SETTINGS):
+            if sp.key == key:
+                self._settings_cursor = idx_s
+                break
+        cur = self._get_current_settings()
+        self._edit_key = key
+        self._edit_reveal = False
+        if spec.value_type == "secret":
+            self._edit_buf = ""
+        else:
+            val = cur.get(key, spec.default)
+            self._edit_buf = "" if val is None else str(val)
+        self._edit_pos = len(self._edit_buf)
+        self._set_status(f"Editing {spec.label} — Enter save · Esc cancel", tone="info", ttl_sec=0.0)
+
+    def _cancel_edit(self) -> None:
+        if self._edit_key:
+            self._edit_key = ""
+            self._edit_buf = ""
+            self._edit_pos = 0
+            self._edit_reveal = False
+            self._set_status("", tone="info", ttl_sec=0.0)
+
+    def _commit_edit(self) -> None:
+        if not self._edit_key:
+            return
+        key = self._edit_key
+        raw_val = self._edit_buf
+        if self._apply_setting(key, raw_val):
+            self._edit_key = ""
+            self._edit_buf = ""
+            self._edit_pos = 0
+            self._edit_reveal = False
+
+    def _move_settings_cursor(self, delta: int) -> None:
+        total = len(EDITABLE_SETTINGS)
+        if total <= 0:
+            return
+        self._settings_cursor = max(0, min(total - 1, self._settings_cursor + delta))
+
+    def _activate_selected_setting(self) -> None:
+        if not (0 <= self._settings_cursor < len(EDITABLE_SETTINGS)):
+            return
+        spec = EDITABLE_SETTINGS[self._settings_cursor]
+        if spec.value_type == "bool":
+            cur = self._get_current_settings()
+            self._apply_setting(spec.key, not bool(cur.get(spec.key, spec.default)))
+        else:
+            self._start_edit(spec.key)
+
     def _build_header_bar(self, width: int, exps: list[Any] | None = None) -> str:
         """Row 1: Single streamlined bar — clickable FolderPass brand on left, compact live endpoints indicator on right."""
+        self._get_current_settings()
         dot = f"{_GREEN}●{_RESET}{_BG_HEADER}"
         ver_str = f" v{self._version}" if self._version else ""
         mode_part = (
@@ -647,53 +915,23 @@ class FolderPassTUI:
         brand_short = f" {dot} {_CYAN}{_BOLD}FolderPass{_RESET}{_BG_HEADER}"
 
         showing = self._showing_banner()
-        active_exps = [e for e in (exps or []) if e.state in ("active", "starting")]
-        has_ngrok = any(e.provider == "ngrok" for e in active_exps)
-        active_labels: list[tuple[str, str]] = []
-        if self._public_url and not has_ngrok:
-            active_labels.append(("ngrok" if "ngrok" in self._public_url.lower() else "Tunnel", "active"))
-        for e in active_exps:
-            active_labels.append((e.label, e.state))
-
         toggle_chip = (" ▴ " if showing else " ▾ ") if width < 32 else (" ▴ Hub " if showing else " ▾ Hub ")
-        summary_parts: list[str] = []
-        for idx, (lbl, st) in enumerate(active_labels):
-            scol = _GREEN if st == "active" else _YELLOW
-            sym = "●" if st == "active" else "◐"
-            if idx > 0:
-                summary_parts.append(f" {_GRAY}·{_RESET}{_BG_HEADER} ")
-            summary_parts.append(f"{scol}{sym}{_RESET}{_BG_HEADER} {_WHITE}{lbl}{_RESET}{_BG_HEADER}")
-        summary_str = "".join(summary_parts)
-        summary_vis = _visible_len(summary_str)
+        right_vis = len(toggle_chip) + 1
 
-        right_full_vis = (summary_vis + 2 if summary_vis else 0) + len(toggle_chip) + 1
-        right_min_vis = len(toggle_chip) + 1
-
-        if _visible_len(brand_full) + right_full_vis + 2 <= width:
+        if _visible_len(brand_full) + right_vis + 2 <= width:
             brand = brand_full
-            show_summary = bool(summary_vis)
-        elif _visible_len(brand_mid) + right_full_vis + 2 <= width:
+        elif _visible_len(brand_mid) + right_vis + 2 <= width:
             brand = brand_mid
-            show_summary = bool(summary_vis)
-        elif _visible_len(brand_mid) + right_min_vis + 2 <= width:
-            brand = brand_mid
-            show_summary = False
         else:
             brand = brand_short
-            show_summary = False
 
         brand_vis = _visible_len(brand)
         # Clicking the FolderPass brand/icon toggles the Banner Overlay
         self._action_hitmap.append((1, 1, min(width, brand_vis), "toggle_banner"))
 
-        right_vis = (summary_vis + 2 if show_summary else 0) + len(toggle_chip) + 1
         gap = max(1, width - brand_vis - right_vis)
         out = [f"{_BG_HEADER}{brand}{' ' * gap}"]
         cur_col = brand_vis + gap + 1
-
-        if show_summary:
-            out.append(f"{summary_str}  ")
-            cur_col += summary_vis + 2
 
         c1_t = cur_col
         c2_t = cur_col + len(toggle_chip) - 1
@@ -788,6 +1026,174 @@ class FolderPassTUI:
             tools_detail = f" · {tool_cnt} tools" if isinstance(tool_cnt, int) else ""
             detail_txt = f"{dot_m} {_WHITE if is_running else _GRAY}{name}{_RESET}{_BG_BANNER}  {_GRAY}{state_txt}{tools_detail}{_RESET}{_BG_BANNER}"
             mcp_entries.append((compact_txt, detail_txt))
+
+        # Scrollable interactive Settings view (toggles + inline text/numeric/PIN editor)
+        if self._hub_detail == "settings":
+            cur_settings = self._get_current_settings()
+            card_s: list[str] = [top]
+            back_lbl = " ← " if inner_w < 34 else " ← Back "
+            t_raw = f"  {_CYAN}{_BOLD}SETTINGS{_RESET}{_BG_BANNER}"
+            max_t = max(4, inner_w - len(back_lbl) - 2)
+            t_clip = _clip_ansi(t_raw, max_t)
+            t_vis = _visible_len(t_clip)
+            gap = max(1, inner_w - t_vis - len(back_lbl) - 1)
+            banner_hits.append((len(card_s), t_vis + gap, len(back_lbl), "close_hub_detail"))
+            card_s.append(_row(f"{t_clip}{' ' * gap}{_BG_CHIP}{back_lbl}{_RESET}{_BG_BANNER}"))
+            card_s.append(sep)
+
+            editing_spec = SETTINGS_BY_KEY.get(self._edit_key) if self._edit_key else None
+            editor_rows = 3 if editing_spec is not None else 0
+            list_h = max(1, body_h - 6 - editor_rows)
+            total_items = len(EDITABLE_SETTINGS)
+            if self._settings_cursor >= total_items:
+                self._settings_cursor = max(0, total_items - 1)
+            if self._settings_cursor < self._hub_detail_scroll:
+                self._hub_detail_scroll = self._settings_cursor
+            elif self._settings_cursor >= self._hub_detail_scroll + list_h:
+                self._hub_detail_scroll = self._settings_cursor - list_h + 1
+            max_scroll = max(0, total_items - list_h)
+            if self._hub_detail_scroll > max_scroll:
+                self._hub_detail_scroll = max_scroll
+            if self._hub_detail_scroll < 0:
+                self._hub_detail_scroll = 0
+
+            start_i = self._hub_detail_scroll
+            end_i = min(total_items, start_i + list_h)
+            tight_s = inner_w < 54
+            ultra_s = inner_w < 36
+            lbl_w = 12 if ultra_s else (15 if tight_s else 18)
+
+            for idx_s in range(start_i, end_i):
+                spec = EDITABLE_SETTINGS[idx_s]
+                row_idx = len(card_s)
+                val = cur_settings.get(spec.key, spec.default)
+                is_sel = idx_s == self._settings_cursor
+                row_bg = _BG_ROW_SEL if is_sel else _BG_BANNER
+                marker = f"{_CYAN}▸{_RESET}{row_bg} " if is_sel else "  "
+                lbl_short = spec.label[:lbl_w]
+                prefix = f"{marker}{_WHITE if is_sel else _GRAY}{lbl_short:<{lbl_w}}{_RESET}{row_bg} "
+                vis_off = _visible_len(prefix)
+                parts_s: list[str] = [prefix]
+
+                def _add_s_chip(text: str, bg: str, act: str) -> None:
+                    nonlocal vis_off
+                    if vis_off + len(text) <= inner_w - 1:
+                        banner_hits.append((row_idx, vis_off, len(text), act))
+                        parts_s.append(f"{bg}{text}{_RESET}{row_bg}")
+                        vis_off += len(text)
+
+                if spec.value_type == "bool":
+                    bval = bool(val)
+                    if spec.key == "allow_unsafe":
+                        chip_txt = " FULL " if bval else " SAFE "
+                        chip_bg = _BG_CHIP_AUTO_ON if bval else _BG_CHIP_CF_ON
+                    elif spec.key == "allow_sudo":
+                        chip_txt = " ON " if bval else " OFF "
+                        chip_bg = _BG_CHIP_DANGER if bval else _BG_CHIP
+                    else:
+                        chip_txt = " ON " if bval else " OFF "
+                        chip_bg = _BG_CHIP_CF_ON if bval else _BG_CHIP
+                    banner_hits.append((row_idx, 1, max(1, vis_off - 1), f"select_setting:{spec.key}"))
+                    _add_s_chip(chip_txt, chip_bg, f"select_setting:{spec.key}")
+                    if not tight_s and inner_w - vis_off > 12:
+                        hint_s = _clip_ansi(f"  {_GRAY}{spec.description}{_RESET}{row_bg}", inner_w - vis_off - 1)
+                        parts_s.append(hint_s)
+                        vis_off += _visible_len(hint_s)
+                else:
+                    tail_s: list[tuple[str, str, str]] = []
+                    if spec.key == "pin" and not ultra_s:
+                        tail_s.append((" ↻ Gen " if not tight_s else "↻", _BG_CHIP, "generate_pin"))
+                    if spec.key in ("ngrok_domain", "public_url") and str(val or "").strip() and not ultra_s:
+                        tail_s.append((" Clear " if not tight_s else "Clr", _BG_CHIP_DANGER, f"clear_setting:{spec.key}"))
+                    tail_s.append((" Edit " if not ultra_s else "Ed", _BG_CHIP_CF_OFF, f"edit_setting:{spec.key}"))
+
+                    sep_t = " " if not ultra_s else ""
+                    tail_len = sum(len(t[0]) for t in tail_s) + len(sep_t) * max(0, len(tail_s) - 1)
+                    max_val = max(4, inner_w - vis_off - tail_len - 3)
+                    if spec.value_type == "secret":
+                        disp = mask_pin(str(val or ""))
+                        val_styled = f"{_WHITE}{disp}{_RESET}{row_bg}"
+                    else:
+                        raw_disp = str(val) if val not in (None, "") else ("(dynamic)" if spec.key == "ngrok_domain" else "(none)")
+                        if spec.restart_required and not tight_s:
+                            raw_disp = f"{raw_disp} (restart)"
+                        if len(raw_disp) > max_val:
+                            raw_disp = raw_disp[: max(1, max_val - 1)] + "…"
+                        val_col = _GRAY if raw_disp.startswith("(") else _WHITE
+                        val_styled = f"{val_col}{raw_disp}{_RESET}{row_bg}"
+                    parts_s.append(val_styled)
+                    v_len = _visible_len(val_styled)
+                    banner_hits.append((row_idx, 1, max(1, vis_off + v_len - 1), f"select_setting:{spec.key}"))
+                    vis_off += v_len
+                    gap_t = max(1, inner_w - vis_off - tail_len - 1)
+                    parts_s.append(" " * gap_t)
+                    vis_off += gap_t
+                    for idx_t, (tl, tbg, tact) in enumerate(tail_s):
+                        _add_s_chip(tl, tbg, tact)
+                        if idx_t < len(tail_s) - 1 and sep_t:
+                            parts_s.append(sep_t)
+                            vis_off += len(sep_t)
+
+                row_line = _clip_ansi("".join(parts_s), max(1, inner_w))
+                r_vis = _visible_len(row_line)
+                fill_r = max(0, inner_w - r_vis)
+                card_s.append(f"{indent}{_CYAN}│{_RESET}{row_bg}{row_line}{row_bg}{' ' * fill_r}{_RESET}{_CYAN}│{_RESET}")
+
+            if editing_spec is not None:
+                card_s.append(sep)
+                edit_row_idx = len(card_s)
+                e_parts: list[str] = [f"  {_CYAN}{_BOLD}{editing_spec.label}:{_RESET}{_BG_BANNER} "]
+                e_off = _visible_len(e_parts[0])
+                e_tail: list[tuple[str, str, str]] = []
+                if editing_spec.value_type == "secret" and not ultra_s:
+                    e_tail.append((" Hide " if self._edit_reveal else " Show ", _BG_CHIP, "edit_toggle_reveal"))
+                e_tail.append((" Save " if not ultra_s else "OK", _BG_CHIP_CF_ON, "edit_save"))
+                e_tail.append((" Cancel " if not ultra_s else "✕", _BG_CHIP_DANGER, "edit_cancel"))
+                e_sep = " " if not ultra_s else ""
+                e_tail_len = sum(len(t[0]) for t in e_tail) + len(e_sep) * max(0, len(e_tail) - 1)
+                box_avail = max(6, inner_w - e_off - e_tail_len - 3)
+                shown_text = (
+                    ("•" * len(self._edit_buf))
+                    if (editing_spec.value_type == "secret" and not self._edit_reveal)
+                    else self._edit_buf
+                )
+                pos = max(0, min(self._edit_pos, len(shown_text)))
+                with_cursor = shown_text[:pos] + "▏" + shown_text[pos:]
+                if len(with_cursor) > box_avail - 2:
+                    start_c = max(0, pos - (box_avail - 4))
+                    with_cursor = with_cursor[start_c : start_c + max(1, box_avail - 2)]
+                box_pad = max(0, (box_avail - 2) - len(with_cursor))
+                box_str = f" {with_cursor}{' ' * box_pad} "
+                e_parts.append(f"{_BG_EDIT_BOX}{box_str}{_RESET}{_BG_BANNER}")
+                e_off += len(box_str)
+                gap_e = max(1, inner_w - e_off - e_tail_len - 1)
+                e_parts.append(" " * gap_e)
+                e_off += gap_e
+                for idx_e, (el, ebg, eact) in enumerate(e_tail):
+                    if e_off + len(el) <= inner_w - 1:
+                        banner_hits.append((edit_row_idx, e_off, len(el), eact))
+                        e_parts.append(f"{ebg}{el}{_RESET}{_BG_BANNER}")
+                        e_off += len(el)
+                    if idx_e < len(e_tail) - 1 and e_sep:
+                        e_parts.append(e_sep)
+                        e_off += len(e_sep)
+                card_s.append(_row("".join(e_parts)))
+                e_hint = "Enter save · Esc cancel · Tab show/hide" if editing_spec.value_type == "secret" else "Enter save · Esc cancel · Ctrl+U clear"
+                card_s.append(_row(f"  {_GRAY}{e_hint}{_RESET}{_BG_BANNER}"))
+            elif body_h >= 6:
+                card_s.append(sep)
+                range_txt = f"{start_i + 1}-{end_i} of {total_items}" if total_items > list_h else f"{total_items} settings"
+                hint_txt = (
+                    f"  {_GRAY}{range_txt} · Click/Enter toggle or edit · ↑↓ · Esc back{_RESET}{_BG_BANNER}"
+                    if inner_w >= 56
+                    else f"  {_GRAY}{range_txt} · Enter edit · Esc{_RESET}{_BG_BANNER}"
+                )
+                card_s.append(_row(hint_txt))
+
+            card_s.append(bot)
+            top_pad = max(0, (body_h - len(card_s)) // 3) if body_h > len(card_s) else 0
+            _register_card_hits(len(card_s), top_pad)
+            return ([""] * top_pad + card_s) if top_pad > 0 else card_s
 
         # Scrollable full detail view for Mounts or MCPs (supports hundreds of entries cleanly)
         if self._hub_detail in ("mounts", "mcps"):
@@ -987,41 +1393,89 @@ class FolderPassTUI:
                     cur_v += add_v
             return lines
 
-        mode_txt = f"{_GREEN}SAFE{_RESET}{_BG_BANNER}" if self._safe_mode else f"{_YELLOW}FULL{_RESET}{_BG_BANNER}"
-        sudo_txt = f"{_RED}ON{_RESET}{_BG_BANNER}" if self._allow_sudo else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
-        shield_txt = f"{_GREEN}ON{_RESET}{_BG_BANNER}" if self._redact_secrets else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
-        snap_txt = f"{_GREEN}ON{_RESET}{_BG_BANNER}" if self._enable_snapshots else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+        self._get_current_settings()
 
-        mode_full = (
-            f"  {_GRAY}{'Mode':<{col_w}}{_RESET}{_BG_BANNER} {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-            f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-            f"{_GRAY}Shield{_RESET}{_BG_BANNER} {shield_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-            f"{_GRAY}Snapshots{_RESET}{_BG_BANNER} {snap_txt}"
-        )
-        mode_mid = (
-            f"  {_GRAY}{'Mode':<{col_w}}{_RESET}{_BG_BANNER} {mode_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-            f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}  {_GRAY}•{_RESET}{_BG_BANNER}  "
-            f"{_GRAY}Shield{_RESET}{_BG_BANNER} {shield_txt}"
-        )
-        mode_short = f"  {mode_txt} {_GRAY}•{_RESET}{_BG_BANNER} Sudo {sudo_txt}" if inner_w >= 20 else f" {mode_txt}"
-        if not compact_col and _visible_len(mode_full) <= inner_w - 2:
-            mode_line = mode_full
-        elif not compact_col and _visible_len(mode_mid) <= inner_w - 2:
-            mode_line = mode_mid
-        else:
-            mode_line = mode_short
+        def _make_mode_row(card_row_idx: int) -> str:
+            mode_txt = f"{_GREEN}SAFE{_RESET}{_BG_BANNER}" if self._safe_mode else f"{_YELLOW}FULL{_RESET}{_BG_BANNER}"
+            sudo_txt = f"{_RED}ON{_RESET}{_BG_BANNER}" if self._allow_sudo else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+            shield_txt = f"{_GREEN}ON{_RESET}{_BG_BANNER}" if self._redact_secrets else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+            snap_txt = f"{_GREEN}ON{_RESET}{_BG_BANNER}" if self._enable_snapshots else f"{_GRAY}OFF{_RESET}{_BG_BANNER}"
+
+            sep_dot = f"  {_GRAY}•{_RESET}{_BG_BANNER}  "
+            sep_dot_vis = 5
+            seg_mode = f"  {_GRAY}{'Mode':<{col_w}}{_RESET}{_BG_BANNER} {mode_txt}"
+            seg_sudo = f"{_GRAY}Sudo{_RESET}{_BG_BANNER} {sudo_txt}"
+            seg_shield = f"{_GRAY}Shield{_RESET}{_BG_BANNER} {shield_txt}"
+            seg_snap = f"{_GRAY}Snapshots{_RESET}{_BG_BANNER} {snap_txt}"
+
+            def _join_clickable(segments: list[tuple[str, str]], lead_pad: int = 0, joiner: str = sep_dot, joiner_vis: int = sep_dot_vis) -> str:
+                out_s: list[str] = [" " * lead_pad] if lead_pad else []
+                off = lead_pad
+                for idx_seg, (styled_seg, act) in enumerate(segments):
+                    if idx_seg > 0:
+                        out_s.append(joiner)
+                        off += joiner_vis
+                    seg_v = _visible_len(styled_seg)
+                    hit_start = off + (2 if idx_seg == 0 and styled_seg.startswith("  ") else 0)
+                    hit_len = seg_v - (2 if idx_seg == 0 and styled_seg.startswith("  ") else 0)
+                    if hit_start + hit_len <= inner_w:
+                        banner_hits.append((card_row_idx, hit_start, max(1, hit_len), act))
+                    out_s.append(styled_seg)
+                    off += seg_v
+                return _row("".join(out_s))
+
+            full_segs = [
+                (seg_mode, "toggle_setting:allow_unsafe"),
+                (seg_sudo, "toggle_setting:allow_sudo"),
+                (seg_shield, "toggle_setting:redact_secrets"),
+                (seg_snap, "toggle_setting:enable_snapshots"),
+            ]
+            mid_segs = full_segs[:3]
+            full_w = sum(_visible_len(s) for s, _ in full_segs) + sep_dot_vis * 3
+            mid_w = sum(_visible_len(s) for s, _ in mid_segs) + sep_dot_vis * 2
+            if not compact_col and full_w <= inner_w - 2:
+                return _join_clickable(full_segs)
+            if not compact_col and mid_w <= inner_w - 2:
+                return _join_clickable(mid_segs)
+            if inner_w >= 20:
+                short_sep = f" {_GRAY}•{_RESET}{_BG_BANNER} "
+                return _join_clickable(
+                    [
+                        (mode_txt, "toggle_setting:allow_unsafe"),
+                        (f"Sudo {sudo_txt}", "toggle_setting:allow_sudo"),
+                    ],
+                    lead_pad=2,
+                    joiner=short_sep,
+                    joiner_vis=3,
+                )
+            return _join_clickable([(mode_txt, "toggle_setting:allow_unsafe")], lead_pad=1)
 
         def _make_title_row(card_row_idx: int) -> str:
-            title_text = "F O L D E R P A S S   M C P" if inner_w >= 34 else "FolderPass MCP"
+            title_text = "F O L D E R P A S S   M C P" if inner_w >= 38 else "FolderPass MCP"
             title = f"  {_CYAN}{_BOLD}{title_text}{_RESET}{_BG_BANNER}"
-            if not has_logs:
+            cfg_lbl = " ⚙ Settings " if inner_w >= 54 else (" ⚙ " if inner_w >= 24 else "")
+            right_chips: list[tuple[str, str]] = []
+            if cfg_lbl:
+                right_chips.append((cfg_lbl, "open_hub_settings"))
+            if has_logs:
+                right_chips.append((" ✕ ", "toggle_banner"))
+            if not right_chips:
                 return _row(title)
-            close_lbl = " ✕ "
-            t_clip = _clip_ansi(title, max(4, inner_w - len(close_lbl) - 2))
+            chip_sep = " "
+            right_w = sum(len(lbl) for lbl, _ in right_chips) + len(chip_sep) * max(0, len(right_chips) - 1)
+            t_clip = _clip_ansi(title, max(4, inner_w - right_w - 2))
             t_vis = _visible_len(t_clip)
-            gap = max(1, inner_w - t_vis - len(close_lbl) - 1)
-            banner_hits.append((card_row_idx, t_vis + gap, len(close_lbl), "toggle_banner"))
-            return _row(f"{t_clip}{' ' * gap}{_BG_CHIP}{close_lbl}{_RESET}{_BG_BANNER}")
+            gap = max(1, inner_w - t_vis - right_w - 1)
+            cur_off = t_vis + gap
+            tail_parts: list[str] = []
+            for idx_r, (lbl, act) in enumerate(right_chips):
+                if idx_r > 0:
+                    tail_parts.append(chip_sep)
+                    cur_off += len(chip_sep)
+                banner_hits.append((card_row_idx, cur_off, len(lbl), act))
+                tail_parts.append(f"{_BG_CHIP}{lbl}{_RESET}{_BG_BANNER}")
+                cur_off += len(lbl)
+            return _row(f"{t_clip}{' ' * gap}{''.join(tail_parts)}")
 
         def _make_pin_row(card_row_idx: int) -> str:
             if compact_col:
@@ -1131,9 +1585,14 @@ class FolderPassTUI:
                 vis_off += len(st_lbl)
                 _append_tail([(" ✕ " if not ultra else "✕", _BG_CHIP_DANGER, f"expose_revoke:{prov}")])
             elif exp_item.state == "active":
+                helper_url = str(getattr(exp_item, "helper_url", "") or "")
+                if not helper_url and prov == "local":
+                    helper_url = SUPERASSISTANT_SEARCH_URL
                 tail: list[tuple[str, str, str]] = []
                 if has_key and not ultra:
                     tail.append((" Key " if not tight else "K", _BG_CHIP, f"expose_copy_key:{prov}"))
+                if helper_url and not ultra:
+                    tail.append((" ↗ " if not tight else "↗", _BG_CHIP_CF_OFF, f"expose_open_helper:{prov}"))
                 if has_rot and not ultra:
                     tail.append((" ↻ " if not tight else "↻", _BG_CHIP, f"expose_rotate:{prov}"))
                 tail.append((" ✕ " if not ultra else "✕", _BG_CHIP_DANGER, f"expose_revoke:{prov}"))
@@ -1211,7 +1670,7 @@ class FolderPassTUI:
         card: list[str] = [top]
         card.append(_make_title_row(len(card)))
         card.append(sep)
-        card.append(_row(mode_line))
+        card.append(_make_mode_row(len(card)))
         card.append(_make_pin_row(len(card)))
         card.extend(
             _pack_labeled_items(
@@ -1243,12 +1702,12 @@ class FolderPassTUI:
         if show_hint:
             card.append(sep)
             if has_logs:
-                h_full = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click URL/PIN copy · ▶ start · ★ auto · ↻ rotate · ✕ stop · [b]/Esc logs{_RESET}{_BG_BANNER}"
-                h_mid = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click URL/PIN · ▶ start · ★ auto · ↻ rotate · ✕ stop · Esc logs{_RESET}{_BG_BANNER}"
-                h_short = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click copy · [b]/Esc logs{_RESET}{_BG_BANNER}"
+                h_full = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click Mode/URL/PIN · ▶ start · ★ auto · ↗ ext · ↻ rotate · ⚙ [g] · Esc logs{_RESET}{_BG_BANNER}"
+                h_mid = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click Mode/URL/PIN · ▶ · ★ · ↗ · ↻ · ⚙ [g] · Esc logs{_RESET}{_BG_BANNER}"
+                h_short = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Click copy · [g] settings · Esc logs{_RESET}{_BG_BANNER}"
             else:
-                h_full = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ start · ★ auto · ↻ rotate · ✕ stop){_RESET}{_BG_BANNER}"
-                h_mid = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ · ★ · ↻ · ✕){_RESET}{_BG_BANNER}"
+                h_full = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(Click Mode/Sudo · ▶ · ★ · ↗ ext · ↻ · ⚙ [g]){_RESET}{_BG_BANNER}"
+                h_mid = f"  {_GREEN}●{_RESET}{_BG_BANNER} Waiting for MCP calls…  {_GRAY}(▶ · ★ · ↗ · ↻ · ⚙ [g]){_RESET}{_BG_BANNER}"
                 h_short = f"  {_GREEN}●{_RESET}{_BG_BANNER} {_GRAY}Waiting for calls…{_RESET}{_BG_BANNER}"
             if _visible_len(h_full) <= inner_w - 1:
                 hint_line = h_full
@@ -1339,9 +1798,7 @@ class FolderPassTUI:
             status_part = f"  {_GRAY}│{_RESET}{_BG_FOOTER} {tone_col}{status_msg}{_RESET}{_BG_FOOTER}"
 
         # Build right shortcuts first so we know exact space available for the live health strip.
-        items: list[tuple[str, str, str]] = [
-            ("toggle_banner", "[b]", "Hub"),
-        ]
+        items: list[tuple[str, str, str]] = []
         if self._health is not None:
             items.append(("toggle_health", "[h]", "Health"))
         items.extend(
@@ -1671,9 +2128,79 @@ class FolderPassTUI:
                 self._dirty.set()
                 continue
 
+            if self._edit_key:
+                if buf.startswith("\033[D"):
+                    with self._lock:
+                        self._edit_pos = max(0, self._edit_pos - 1)
+                    buf = buf[3:]
+                    self._dirty.set()
+                    continue
+                if buf.startswith("\033[C"):
+                    with self._lock:
+                        self._edit_pos = min(len(self._edit_buf), self._edit_pos + 1)
+                    buf = buf[3:]
+                    self._dirty.set()
+                    continue
+                if buf.startswith("\033[3~"):
+                    with self._lock:
+                        if self._edit_pos < len(self._edit_buf):
+                            self._edit_buf = self._edit_buf[: self._edit_pos] + self._edit_buf[self._edit_pos + 1 :]
+                    buf = buf[4:]
+                    self._dirty.set()
+                    continue
+                if buf.startswith("\033[H") or buf.startswith("\033OH"):
+                    with self._lock:
+                        self._edit_pos = 0
+                    buf = buf[3:]
+                    self._dirty.set()
+                    continue
+                if buf.startswith("\033[F") or buf.startswith("\033OF"):
+                    with self._lock:
+                        self._edit_pos = len(self._edit_buf)
+                    buf = buf[3:]
+                    self._dirty.set()
+                    continue
+                if buf.startswith("\033"):
+                    if len(buf) == 1:
+                        with self._lock:
+                            self._cancel_edit()
+                        self._dirty.set()
+                        return ""
+                    if len(buf) < 16 and not any(c in buf[1:] for c in "mM~ABCDHF"):
+                        return buf
+                    buf = buf[1:]
+                    continue
+                ch = buf[0]
+                buf = buf[1:]
+                with self._lock:
+                    if ch in ("\r", "\n"):
+                        self._commit_edit()
+                    elif ch == "\x03":
+                        self._cancel_edit()
+                    elif ch in ("\x7f", "\x08"):
+                        if self._edit_pos > 0:
+                            self._edit_buf = self._edit_buf[: self._edit_pos - 1] + self._edit_buf[self._edit_pos :]
+                            self._edit_pos -= 1
+                    elif ch == "\x15":
+                        self._edit_buf = ""
+                        self._edit_pos = 0
+                    elif ch == "\x01":
+                        self._edit_pos = 0
+                    elif ch == "\x05":
+                        self._edit_pos = len(self._edit_buf)
+                    elif ch == "\t":
+                        self._edit_reveal = not self._edit_reveal
+                    elif ord(ch) >= 32 and ch != "\x7f":
+                        self._edit_buf = self._edit_buf[: self._edit_pos] + ch + self._edit_buf[self._edit_pos :]
+                        self._edit_pos += 1
+                self._dirty.set()
+                continue
+
             if buf.startswith("\033[A"):
                 with self._lock:
-                    if self._showing_banner() and self._hub_detail:
+                    if self._showing_banner() and self._hub_detail == "settings":
+                        self._move_settings_cursor(-1)
+                    elif self._showing_banner() and self._hub_detail:
                         self._hub_detail_scroll = max(0, self._hub_detail_scroll - 1)
                     else:
                         self._scroll_from_bottom += 1
@@ -1682,7 +2209,9 @@ class FolderPassTUI:
                 continue
             if buf.startswith("\033[B"):
                 with self._lock:
-                    if self._showing_banner() and self._hub_detail:
+                    if self._showing_banner() and self._hub_detail == "settings":
+                        self._move_settings_cursor(1)
+                    elif self._showing_banner() and self._hub_detail:
                         self._hub_detail_scroll += 1
                     else:
                         self._scroll_from_bottom = max(0, self._scroll_from_bottom - 1)
@@ -1691,7 +2220,9 @@ class FolderPassTUI:
                 continue
             if buf.startswith("\033[5~"):
                 with self._lock:
-                    if self._showing_banner() and self._hub_detail:
+                    if self._showing_banner() and self._hub_detail == "settings":
+                        self._move_settings_cursor(-6)
+                    elif self._showing_banner() and self._hub_detail:
                         self._hub_detail_scroll = max(0, self._hub_detail_scroll - 10)
                     else:
                         self._scroll_from_bottom += 10
@@ -1700,7 +2231,9 @@ class FolderPassTUI:
                 continue
             if buf.startswith("\033[6~"):
                 with self._lock:
-                    if self._showing_banner() and self._hub_detail:
+                    if self._showing_banner() and self._hub_detail == "settings":
+                        self._move_settings_cursor(6)
+                    elif self._showing_banner() and self._hub_detail:
                         self._hub_detail_scroll += 10
                     else:
                         self._scroll_from_bottom = max(0, self._scroll_from_bottom - 10)
@@ -1716,6 +2249,7 @@ class FolderPassTUI:
                             self._dirty.set()
                             return ""
                         if self._hub_detail:
+                            self._cancel_edit()
                             self._hub_detail = ""
                             self._hub_detail_scroll = 0
                             self._dirty.set()
@@ -1732,6 +2266,12 @@ class FolderPassTUI:
 
             ch = buf[0]
             buf = buf[1:]
+            if ch in ("\r", "\n", " ") and self._showing_banner() and self._hub_detail == "settings":
+                with self._lock:
+                    self._activate_selected_setting()
+                self._dirty.set()
+                continue
+
             if ch in ("\x03", "\x04", "\x11"):
                 qk = {"\x03": "Ctrl+C", "\x04": "Ctrl+D", "\x11": "Ctrl+Q"}[ch]
                 now_m = time.monotonic()
@@ -1755,6 +2295,9 @@ class FolderPassTUI:
                 "B": "toggle_banner",
                 "s": "toggle_banner",
                 "S": "toggle_banner",
+                "g": "open_hub_settings",
+                "G": "open_hub_settings",
+                ",": "open_hub_settings",
                 "h": "toggle_health",
                 "H": "toggle_health",
                 "m": "toggle_select",

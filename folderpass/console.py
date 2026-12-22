@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime
 import difflib
+import json
 import os
 import re
 import shutil
@@ -148,6 +149,10 @@ def _collapse_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\r", "")).strip()
 
 
+_SEARCH_HIT_RE = re.compile(r"^([A-Za-z0-9._-]+):([^:\n]+):(\d+):\s?(.*)$")
+_LIST_ITEM_RE = re.compile(r"^\[(DIR|FILE)\]\s+(.+?)(?:\s+(\([^)]+\)))?$")
+
+
 def _truncate(text: str, limit: int) -> str:
     clean = text.replace("\r", "").replace("\t", "  ")
     if limit <= 1:
@@ -155,6 +160,33 @@ def _truncate(text: str, limit: int) -> str:
     if len(clean) <= limit:
         return clean
     return clean[: limit - 1] + "…"
+
+
+def _shorten_path_parts(full: str, max_len: int) -> tuple[str, str]:
+    """Visually shorten a slash-separated path by whole directory segments.
+
+    Returns `(dir_prefix, base_name)` where `dir_prefix` is empty if there is no slash.
+    """
+    cleaned = str(full or "").strip()
+    if "/" not in cleaned:
+        return "", _truncate(cleaned, max_len)
+    parts = cleaned.split("/")
+    base = parts[-1]
+    dirs = parts[:-1]
+    if len(cleaned) <= max_len:
+        return "/".join(dirs), base
+    prefix = dirs[0]
+    tail: list[str] = []
+    used = len(prefix) + len(base) + 4  # "<prefix>/…/<base>"
+    for seg in reversed(dirs[1:]):
+        if used + len(seg) + 1 <= max_len:
+            tail.append(seg)
+            used += len(seg) + 1
+        else:
+            break
+    tail.reverse()
+    dir_str = f"{prefix}/…/{'/'.join(tail)}" if tail else f"{prefix}/…"
+    return dir_str, _truncate(base, max_len)
 
 
 def _parse_exec_output(result_text: str) -> tuple[int | None, list[str]]:
@@ -313,35 +345,96 @@ class TerminalActivityLogger:
         if not ws and not rel:
             return ""
         full = f"{ws}/{rel}" if (ws and rel) else (ws or rel)
-        if "/" not in full:
-            return self._c(_BOLD, _truncate(full, max_len))
-
-        parts = full.split("/")
-        base = parts[-1]
-        dirs = parts[:-1]
-
-        # Shorten by whole directory segments so folder names are never chopped in half
-        if len(full) <= max_len:
-            dir_str = "/".join(dirs)
-        else:
-            prefix = dirs[0]
-            tail: list[str] = []
-            used = len(prefix) + len(base) + 4  # "<prefix>/…/<base>"
-            for seg in reversed(dirs[1:]):
-                if used + len(seg) + 1 <= max_len:
-                    tail.append(seg)
-                    used += len(seg) + 1
-                else:
-                    break
-            tail.reverse()
-            if tail:
-                dir_str = f"{prefix}/…/{'/'.join(tail)}"
-            else:
-                dir_str = f"{prefix}/…"
-
+        dir_str, base = _shorten_path_parts(full, max_len)
+        if not dir_str:
+            return self._c(_BOLD, base)
         file_url = self._resolve_file_url(ws, rel)
-        styled = self._c(_GRAY, dir_str + "/") + self._c(_BOLD, _truncate(base, max_len))
+        styled = self._c(_GRAY, dir_str + "/") + self._c(_BOLD, base)
         return self._link(file_url, styled)
+
+    def _format_search_hit_line(self, raw_line: str, max_loc: int = 40) -> str:
+        """Visually shorten file locations in search results while preserving code readability."""
+        safe = self._redact(raw_line)
+        m = _SEARCH_HIT_RE.match(safe)
+        if not m:
+            if safe.startswith("Found ") or safe.startswith("No matches"):
+                return self._c(_GRAY, safe)
+            return _highlight_code(safe, color=self._color)
+        ws, rel_path, lno, snippet = m.group(1), m.group(2), m.group(3), m.group(4)
+        full_loc = f"{ws}/{rel_path.lstrip('/')}"
+        dir_str, base = _shorten_path_parts(full_loc, max_loc)
+        loc_styled = (
+            self._c(_GRAY, dir_str + "/") + self._c(_BOLD, base)
+            if dir_str
+            else self._c(_BOLD, base)
+        )
+        return f"{loc_styled}{self._c(_CYAN, ':' + lno + ':')} {_highlight_code(snippet, color=self._color)}"
+
+    def _format_list_workspaces_body(self, result_text: str) -> tuple[list[str], str]:
+        """Render the exact workspace list sent to the LLM as clean expandable lines."""
+        text = (result_text or "").strip()
+        if not text:
+            return [], "0 ws"
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            lines = [self._redact(ln) for ln in text.splitlines() if ln.strip()]
+            return lines[:200], f"{len(lines)}L"
+        if not isinstance(payload, dict) or not isinstance(payload.get("workspaces"), list):
+            lines = [self._redact(ln) for ln in text.splitlines() if ln.strip()]
+            return lines[:200], f"{len(lines)}L"
+        ws_items = payload["workspaces"]
+        body: list[str] = []
+        mode_lbl = "SAFE" if payload.get("safe_mode") else "FULL"
+        sudo_lbl = "ON" if payload.get("sudo_enabled") else "OFF"
+        body.append(
+            self._c(_GRAY, f"mode={mode_lbl} · sudo={sudo_lbl} · {len(ws_items)} workspace(s)")
+        )
+        for item in ws_items[:200]:
+            if not isinstance(item, dict):
+                continue
+            alias = str(item.get("alias") or "?")
+            mode = str(item.get("mode") or "rw")
+            avail = bool(item.get("available", True))
+            dot = self._c(_GREEN, "●") if avail else self._c(_RED, "✕")
+            mode_col = _CYAN if mode == "ro" else _GREEN
+            status_txt = "" if avail else f" {self._c(_RED, '(missing)')}"
+            body.append(f"{dot} {self._c(_BOLD, alias)}  {self._c(mode_col, '[' + mode + ']')}{status_txt}")
+        if len(ws_items) > 200:
+            body.append(self._c(_GRAY, f"  … (+{len(ws_items) - 200} more workspaces)"))
+        return body, f"{len(ws_items)} ws"
+
+    def _format_list_files_body(self, result_text: str) -> tuple[list[str], str]:
+        """Render the exact file/folder listing sent to the LLM as clean expandable lines."""
+        raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
+        if not raw_lines:
+            return [], "0 items"
+        body: list[str] = []
+        item_count = 0
+        for idx, raw_ln in enumerate(raw_lines[:201]):
+            safe = self._redact(raw_ln)
+            if idx == 0 and safe.startswith("Workspace "):
+                body.append(self._c(_GRAY, safe))
+                continue
+            m = _LIST_ITEM_RE.match(safe)
+            if m:
+                item_count += 1
+                kind, entry_path, size_part = m.group(1), m.group(2), m.group(3) or ""
+                trimmed = entry_path.rstrip("/")
+                dir_str, base = _shorten_path_parts(trimmed, 56)
+                if kind == "DIR":
+                    path_s = (self._c(_GRAY, dir_str + "/") if dir_str else "") + self._c(_CYAN + _BOLD, base + "/")
+                    body.append(f"{self._c(_CYAN, '[DIR] ')} {path_s}")
+                else:
+                    path_s = (self._c(_GRAY, dir_str + "/") if dir_str else "") + self._c(_BOLD, base)
+                    sz_s = f" {self._c(_GRAY, size_part)}" if size_part else ""
+                    body.append(f"{self._c(_GRAY, '[FILE]')} {path_s}{sz_s}")
+            else:
+                body.append(safe)
+        total_items = max(item_count, max(0, len(raw_lines) - (1 if raw_lines and raw_lines[0].startswith("Workspace ") else 0)))
+        if len(raw_lines) > 201:
+            body.append(self._c(_GRAY, f"  … (+{len(raw_lines) - 201} more lines)"))
+        return body, f"{total_items} items"
 
     def _card(self, header: str, body_lines: list[str], width: int) -> str:
         if self._compact or not body_lines:
@@ -446,6 +539,7 @@ class TerminalActivityLogger:
         meta: str = "",
         is_noise: bool = False,
         coalesce_key: str = "",
+        body_lines: list[str] | None = None,
     ) -> None:
         """Log structured MCP lifecycle/sync/ping RPC activity cleanly."""
         tag_map = {
@@ -465,6 +559,7 @@ class TerminalActivityLogger:
                     tag_col,
                     summary,
                     meta=meta,
+                    body_lines=list(body_lines or []),
                     source_label=source_label,
                     source_color=_source_color(source_kind),
                     is_noise=is_noise,
@@ -614,9 +709,10 @@ class TerminalActivityLogger:
             return f"{ts} {eid} {self._c(_BLUE, '● Read  ')} {path_lbl}{span}  {dur}\n"
 
         if tool_name == "search_text":
+            search_path_lbl = self._format_path(a, max_len=min(36, max(20, width - 54)))
             query = _truncate(self._redact(str(a.get("query") or "")), 48)
             q_lbl = self._c(_YELLOW, f'"{query}"')
-            return f"{ts} {eid} {self._c(_CYAN, '● Search')} {path_lbl}  {q_lbl}  {dur}\n"
+            return f"{ts} {eid} {self._c(_CYAN, '● Search')} {search_path_lbl}  {q_lbl}  {dur}\n"
 
         if tool_name == "list_snapshots":
             return f"{ts} {eid} {self._c(_CYAN, '● Snaps ')} list snapshots  {dur}\n"
@@ -944,9 +1040,17 @@ class TerminalActivityLogger:
             return TuiEvent(eid, ts, "Error ", _RED + _BOLD, tool_name, file_lbl, abs_path, dur, body)
 
         if tool_name == "list_workspaces":
-            return TuiEvent(eid, ts, "List  ", _CYAN, "workspaces", "", "", dur)
+            body, count_meta = self._format_list_workspaces_body(result_text)
+            return TuiEvent(eid, ts, "List  ", _CYAN, "workspaces", "", "", f"{count_meta}  {dur}", body)
         if tool_name == "list_files":
-            return TuiEvent(eid, ts, "List  ", _CYAN, "", file_lbl or "/", abs_path, dur)
+            body, count_meta = self._format_list_files_body(result_text)
+            return TuiEvent(eid, ts, "List  ", _CYAN, "", file_lbl or "/", abs_path, f"{count_meta}  {dur}", body)
+        if tool_name == "list_snapshots":
+            raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
+            body = [self._redact(ln) for ln in raw_lines[:200]]
+            if len(raw_lines) > 200:
+                body.append(self._c(_GRAY, f"  … (+{len(raw_lines) - 200} more lines)"))
+            return TuiEvent(eid, ts, "Snaps ", _CYAN, "snapshots", "", "", f"{len(raw_lines)}L  {dur}", body)
         if tool_name == "read_media":
             raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
             meta_line = raw_lines[1] if len(raw_lines) > 1 else (raw_lines[0] if raw_lines else "")
@@ -968,9 +1072,14 @@ class TerminalActivityLogger:
             return TuiEvent(eid, ts, "Read  ", _BLUE, span, file_lbl, abs_path, f"{len(raw_lines)}L  {dur}", body)
         if tool_name == "search_text":
             q = _truncate(self._redact(str(a.get("query") or "")), 44)
+            search_file_lbl = self._format_path(a, max_len=36) if (ws or rel) else ""
             raw_lines = [ln for ln in (result_text or "").splitlines() if ln.strip()]
-            body = [_highlight_code(self._redact(ln), color=self._color) for ln in raw_lines[:100]]
-            return TuiEvent(eid, ts, "Search", _CYAN, self._c(_YELLOW, f'"{q}"'), file_lbl, abs_path, f"{len(raw_lines)} hits  {dur}", body)
+            hit_lines = [ln for ln in raw_lines if _SEARCH_HIT_RE.match(ln)]
+            body = [self._format_search_hit_line(ln, max_loc=40) for ln in raw_lines[:100]]
+            if len(raw_lines) > 100:
+                body.append(self._c(_GRAY, f"  … (+{len(raw_lines) - 100} more lines)"))
+            hit_count = len(hit_lines) if hit_lines else (0 if (raw_lines and raw_lines[0].startswith("No matches")) else len(raw_lines))
+            return TuiEvent(eid, ts, "Search", _CYAN, self._c(_YELLOW, f'"{q}"'), search_file_lbl, abs_path, f"{hit_count} hits  {dur}", body)
         if tool_name == "write_file":
             lines = str(a.get("content") or "").splitlines()
             body = [

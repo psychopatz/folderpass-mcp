@@ -214,6 +214,24 @@ class OAuthStore:
             self._save_locked()
         return dict(record)
 
+    def update_pin(self, new_pin: str) -> None:
+        """Rotate the active OAuth PIN at runtime (invalidates active OAuth sessions, preserves Local/LAN token)."""
+        cleaned = str(new_pin or "").strip()
+        if len(cleaned) < 6:
+            raise ValueError("PIN must be at least 6 characters")
+        new_hash = hashlib.sha256(f"folderpass-pin-v1:{cleaned}".encode("utf-8")).hexdigest()
+        with self._lock:
+            if cleaned == self._pin:
+                return
+            self._pin = cleaned
+            self._pin_hash = new_hash
+            self._pin_failures = 0
+            self._locked_until = 0.0
+            self._auth_codes.clear()
+            self._access_tokens.clear()
+            self._refresh_tokens.clear()
+            self._save_locked()
+
     def check_pin(self, candidate: str) -> PinCheckResult:
         """Verify user PIN with constant-time compare and 5-failure lockout."""
         now = self._now()

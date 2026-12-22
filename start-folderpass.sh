@@ -4,7 +4,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$APP_DIR"
 
-# Load local overrides from .env if present
+# Load optional local overrides from .env if present
 if [[ -f "$APP_DIR/.env" ]]; then
   set -a
   # shellcheck disable=SC1091
@@ -12,45 +12,46 @@ if [[ -f "$APP_DIR/.env" ]]; then
   set +a
 fi
 
-DOMAIN="${NGROK_DOMAIN:-}"
-PORT="${FOLDERPASS_PORT:-8787}"
-PIN_FILE="$APP_DIR/.folderpass-pin"
-
-# Generate a persistent 16-char PIN on first run so sessions survive restarts
-if [[ ! -f "$PIN_FILE" ]]; then
-  python3 -c "import secrets; print(secrets.token_urlsafe(12)[:16])" > "$PIN_FILE"
-  chmod 600 "$PIN_FILE"
+# One-time migration: if legacy .folderpass-pin exists and settings.json has no PIN yet,
+# migrate it into the unified settings store so existing OAuth sessions survive seamlessly.
+LEGACY_PIN_FILE="$APP_DIR/.folderpass-pin"
+if [[ -f "$LEGACY_PIN_FILE" && -z "${FOLDERPASS_PIN:-}" ]]; then
+  LEGACY_PIN="$(tr -d '\r\n' < "$LEGACY_PIN_FILE" || true)"
+  if [[ -n "$LEGACY_PIN" ]]; then
+    python3 -c '
+import sys
+from folderpass.config import SettingsStore, resolve_state_dir
+store = SettingsStore(resolve_state_dir())
+if not store.get("pin"):
+    store.set("pin", sys.argv[1])
+' "$LEGACY_PIN" 2>/dev/null || true
+  fi
 fi
-PIN="${FOLDERPASS_PIN:-$(cat "$PIN_FILE")}"
-
-echo "=========================================="
-echo "  FolderPass MCP — Unified LLM Hub"
-if [[ -n "$DOMAIN" ]]; then
-  echo "  ngrok   : https://${DOMAIN}/mcp (autorun default)"
-else
-  echo "  ngrok   : on-demand in TUI (click +ngrok or [s] Setup)"
-fi
-if [[ "${FOLDERPASS_SHOW_SECRETS:-0}" == "1" ]]; then
-  echo "  Auth PIN: ${PIN}"
-else
-  echo "  Auth PIN: ••••••••  (click PIN in TUI to copy)"
-fi
-echo "=========================================="
-echo ""
 
 SERVE_ARGS=(
   --config "$APP_DIR/workspaces.json"
-  --port "$PORT"
-  --pin "$PIN"
 )
-if [[ -n "$DOMAIN" ]]; then
-  SERVE_ARGS+=(--ngrok-domain "${DOMAIN}")
+if [[ -n "${FOLDERPASS_PORT:-}" ]]; then
+  SERVE_ARGS+=(--port "${FOLDERPASS_PORT}")
+fi
+if [[ -n "${FOLDERPASS_PIN:-}" ]]; then
+  SERVE_ARGS+=(--pin "${FOLDERPASS_PIN}")
+fi
+if [[ -n "${NGROK_DOMAIN:-}" ]]; then
+  SERVE_ARGS+=(--ngrok-domain "${NGROK_DOMAIN}")
 fi
 if [[ -n "${FOLDERPASS_EXTRA_ARGS:-}" ]]; then
   # shellcheck disable=SC2206
   EXTRA_ARR=(${FOLDERPASS_EXTRA_ARGS})
   SERVE_ARGS+=("${EXTRA_ARR[@]}")
 fi
+
+echo "=========================================="
+echo "  FolderPass MCP — Unified LLM Hub"
+echo "  Settings: ~/.local/state/folderpass/settings.json"
+echo "            (edit live in TUI [g] or via \`folderpass config\`)"
+echo "=========================================="
+echo ""
 
 if [[ -t 0 && -t 1 ]]; then
   python3 -c '
