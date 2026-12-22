@@ -195,10 +195,14 @@ class FolderPassContext:
             state_dir=settings.state_dir,
             ephemeral=settings.ephemeral_tokens,
         )
+        default_auto = ("ngrok",) if settings.ngrok_domain else ()
         self.exposure = ExposureManager(
             local_url=f"http://{settings.host}:{settings.port}",
             oauth_store=self.oauth,
             audit_logger=self.audit,
+            state_dir=None if settings.ephemeral_tokens else settings.state_dir,
+            default_autorun=default_auto,
+            ngrok_domain=settings.ngrok_domain,
             lan_listener_factory=self._start_lan_listener,
         )
         self.mcp_bridge = McpBridge(parse_mcp_servers_from_file(settings.config_path))
@@ -288,11 +292,18 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
         req_host = normalize_host(self._request_host())
         local_snap = self.ctx.exposure.snapshot("local")
         local_lan_ip = local_snap.host if local_snap.is_active else ""
+        ngrok_snap = self.ctx.exposure.snapshot("ngrok")
+        ngrok_hosts = {ngrok_snap.host} if (ngrok_snap.is_active and ngrok_snap.host) else set()
+        if not ngrok_hosts and self.ctx.settings.public_url:
+            pub_host = normalize_host(urlparse(self.ctx.settings.public_url).netloc)
+            if "ngrok" in pub_host:
+                ngrok_hosts.add(pub_host)
         return classify_ingress(
             path=raw_path,
             peer_ip=peer_ip,
             request_host=req_host,
-            active_cloudflare_hosts=self.ctx.exposure.active_hosts(),
+            active_cloudflare_hosts=self.ctx.exposure.active_hosts(auth_modes=("header",)),
+            active_ngrok_hosts=ngrok_hosts,
             local_lan_ip=local_lan_ip,
         )
 
@@ -375,6 +386,9 @@ class FolderPassRequestHandler(http.server.BaseHTTPRequestHandler):
             return f"https://{norm_host}"
         if self.ctx.settings.public_url:
             return self.ctx.settings.public_url
+        ngrok_snap = self.ctx.exposure.snapshot("ngrok")
+        if ngrok_snap.is_active and ngrok_snap.public_url:
+            return ngrok_snap.public_url
         if not host:
             host = f"{self.ctx.settings.host}:{self.ctx.settings.port}"
         proto = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()

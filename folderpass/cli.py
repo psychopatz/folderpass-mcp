@@ -21,6 +21,7 @@ from .config import (
     WorkspaceConfigLoader,
     WorkspaceSpec,
     parse_workspace_flag,
+    resolve_ngrok_domain,
     resolve_pin,
     resolve_public_url,
     resolve_state_dir,
@@ -82,6 +83,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     pin, generated_pin = resolve_pin(args.pin)
     public_url = resolve_public_url(args.public_url)
+    ngrok_domain = resolve_ngrok_domain(getattr(args, "ngrok_domain", None))
     state_dir = resolve_state_dir(args.state_dir)
 
     settings = ServerSettings(
@@ -91,6 +93,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         port=int(args.port),
         pin=pin,
         public_url=public_url,
+        ngrok_domain=ngrok_domain,
         state_dir=state_dir,
         allow_unsafe=bool(args.allow_unsafe),
         allow_sudo=bool(args.allow_sudo),
@@ -113,7 +116,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     server = FolderPassHTTPServer((settings.host, settings.port), ctx)
     listen_base = f"http://{settings.host}:{settings.port}"
-    ext_base = public_url or listen_base
+    ext_base = public_url or ""
     raw_expose = (getattr(args, "expose", None) or "").strip()
     expose_providers = [p.strip().lower() for p in raw_expose.split(",") if p.strip()]
     avail_providers = list_exposure_providers()
@@ -148,8 +151,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         ctx.console.attach_tui(tui)
         srv_thread = threading.Thread(target=server.serve_forever, name="folderpass-http", daemon=True)
         srv_thread.start()
-        for prov in expose_providers:
-            ctx.exposure.enable(prov, wait=False)
+        ctx.exposure.start_autorun(extra_providers=expose_providers, wait=False)
         try:
             tui.run()
         except KeyboardInterrupt:
@@ -162,7 +164,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         return 0
 
     print(f"{SERVER_NAME} v{__version__} listening on {listen_base}/mcp", flush=True)
-    print(f"Public base URL : {ext_base}/mcp", flush=True)
+    if ext_base:
+        print(f"Public base URL : {ext_base}/mcp", flush=True)
     print(f"Mode            : {'safe-by-default' if settings.safe_mode else 'FULL (--allow-unsafe)'}", flush=True)
     print(
         f"Sudo elevation  : {'enabled (native desktop approval + OS auth)' if settings.allow_sudo else 'disabled'}",
@@ -184,14 +187,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("Controls        : type 'c'+Enter to collapse/expand cards, 'e [id]'+Enter to view full diff/output", flush=True)
     ctx.console.start_interactive_controls()
 
-    for prov in expose_providers:
-        exp_snap = ctx.exposure.enable(prov, wait=True)
+    for exp_snap in ctx.exposure.start_autorun(extra_providers=expose_providers, wait=True):
         if exp_snap.is_active:
-            print(f"Dynamic ({exp_snap.label}) : {exp_snap.mcp_url}", flush=True)
+            print(f"Exposure ({exp_snap.label}) : {exp_snap.mcp_url}", flush=True)
             if exp_snap.auth_mode == "header":
-                print(f"Dynamic Bearer  : {exp_snap.token}", flush=True)
+                print(f"Exposure Bearer : {exp_snap.token}", flush=True)
         else:
-            print(f"Dynamic ({prov}) failed: {exp_snap.error}", flush=True)
+            print(f"Exposure ({exp_snap.provider}) failed: {exp_snap.error}", flush=True)
 
     try:
         server.serve_forever()
@@ -408,7 +410,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     p_serve.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Listen port (default: {DEFAULT_PORT})")
     p_serve.add_argument("--pin", default=None, help="Override auth PIN (or set FOLDERPASS_PIN / MCP_PIN)")
-    p_serve.add_argument("--public-url", default=None, help="Public HTTPS origin (or FOLDERPASS_PUBLIC_URL)")
+    p_serve.add_argument("--public-url", default=None, help="External public HTTPS origin (or FOLDERPASS_PUBLIC_URL)")
+    p_serve.add_argument(
+        "--ngrok-domain",
+        default=None,
+        help="Optional static ngrok domain for the managed ngrok exposure (or NGROK_DOMAIN)",
+    )
     p_serve.add_argument("--state-dir", default=None, help="Directory for snapshots, audit log, and tokens")
     p_serve.add_argument("--ephemeral-tokens", action="store_true", help="Keep OAuth tokens in RAM only")
     p_serve.add_argument("--allow-unsafe", action="store_true", help="Enable delete_path, download_url_to_file, run_command")

@@ -1,20 +1,22 @@
-"""Universal, registry-driven dynamic exposure pipeline for FolderPass MCP.
+"""Universal, registry-driven exposure & autorun pipeline for FolderPass MCP.
 
-Supports independent on-demand secondary ingresses side-by-side with the primary
-tunnel/server, each managed through the same self-registering TunnelProvider
-interface and isolated RAM-only token lifecycle:
-  - `cloudflare`: Cloudflare Quick Tunnel (`*.trycloudflare.com`) + host-bound Bearer header
-  - `local`: Loopback-only browser-extension endpoint (`http://127.0.0.1:<port>/local/<token>/mcp`)
+Manages all ingress providers through one unified, self-registering TunnelProvider
+registry and persistent startup autorun preferences (`<state_dir>/settings.json`):
+  - `ngrok`: Managed ngrok HTTPS tunnel (`--url=<domain>` or dynamic) using OAuth 2.1 + PIN
+  - `cloudflare`: On-demand Cloudflare Quick Tunnel (`*.trycloudflare.com`) + host-bound Bearer header
+  - `local`: On-demand Local/LAN listener (`http://<lan-ip>:<port>/local/<token>/mcp`) with saved token
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -28,7 +30,9 @@ from .audit import AuditLogger
 from .oauth import OAuthStore
 
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.IGNORECASE)
+_NGROK_URL_RE = re.compile(r"\burl=(https://[^\s\"']+)", re.IGNORECASE)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_PROVIDER_ORDER = ("ngrok", "cloudflare", "local")
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any], timeout_sec: float = 2.0) -> None:
@@ -74,6 +78,15 @@ def _extract_host(url: str) -> str:
     return (parsed.hostname or "").strip().lower()
 
 
+def _normalize_domain(raw: str) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if "://" in val:
+        return _extract_host(val)
+    return val.split("/", 1)[0].strip().lower()
+
+
 def detect_lan_ipv4() -> str | None:
     """Detect this machine's primary private/LAN IPv4 address without sending network traffic."""
     for target in (("10.255.255.255", 1), ("192.0.2.1", 80), ("1.1.1.1", 80)):
@@ -110,7 +123,8 @@ class TunnelProvider(ABC):
 
     name: str = ""
     label: str = ""
-    auth_mode: str = "header"  # "header" (Authorization: Bearer) | "path" (/local/<token>/mcp)
+    auth_mode: str = "header"  # "oauth" (PIN/OAuth 2.1) | "header" (Bearer) | "path" (/local/<token>/mcp)
+    supports_rotate: bool = True
 
     @abstractmethod
     def check_available(self) -> tuple[bool, str]:
@@ -124,7 +138,7 @@ class TunnelProvider(ABC):
         cancel_event: threading.Event,
         timeout_sec: float = 25.0,
     ) -> TunnelHandle:
-        """Start a dynamic exposure forwarding to `local_url` and return its handle."""
+        """Start an exposure forwarding to `local_url` and return its handle."""
 
 
 _PROVIDER_REGISTRY: dict[str, type[TunnelProvider]] = {}
@@ -149,7 +163,138 @@ def get_exposure_provider(name: str) -> TunnelProvider:
 
 
 def list_exposure_providers() -> list[str]:
-    return sorted(_PROVIDER_REGISTRY)
+    ordered = [p for p in _DEFAULT_PROVIDER_ORDER if p in _PROVIDER_REGISTRY]
+    for name in sorted(_PROVIDER_REGISTRY):
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+@register_exposure_provider
+class NgrokTunnelProvider(TunnelProvider):
+    """Managed ngrok HTTPS tunnel using FolderPass OAuth 2.1 + PIN authentication."""
+
+    name = "ngrok"
+    label = "ngrok"
+    auth_mode = "oauth"
+    supports_rotate = False
+
+    def __init__(self) -> None:
+        self._domain: str = ""
+
+    def configure_ngrok(self, *, domain: str = "") -> None:
+        self._domain = _normalize_domain(domain)
+
+    def _find_binary(self) -> str | None:
+        found = shutil.which("ngrok")
+        if found:
+            return found
+        for candidate in (
+            Path("/usr/local/bin/ngrok"),
+            Path.home() / ".local" / "bin" / "ngrok",
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+
+    def check_available(self) -> tuple[bool, str]:
+        binary = self._find_binary()
+        if not binary:
+            return False, "ngrok not found in PATH or /usr/local/bin"
+        return True, binary
+
+    def start(
+        self,
+        local_url: str,
+        *,
+        cancel_event: threading.Event,
+        timeout_sec: float = 25.0,
+    ) -> TunnelHandle:
+        binary = self._find_binary()
+        if not binary:
+            raise RuntimeError("ngrok is not installed (expected in PATH or /usr/local/bin)")
+
+        parsed = urlsplit(str(local_url or "http://127.0.0.1:8787"))
+        port = int(parsed.port or 8787)
+        cmd = [binary, "http"]
+        if self._domain:
+            cmd.append(f"--url={self._domain}")
+        cmd.extend([str(port), "--log=stdout"])
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=(os.name == "posix"),
+        )
+
+        found_url: list[str] = []
+        recent_lines: list[str] = []
+        ready_ev = threading.Event()
+        exited_ev = threading.Event()
+
+        def _drain_output() -> None:
+            stream = proc.stdout
+            if stream is None:
+                exited_ev.set()
+                return
+            try:
+                for line in stream:
+                    cleaned = line.strip()
+                    if cleaned and not found_url:
+                        recent_lines.append(cleaned)
+                        if len(recent_lines) > 15:
+                            recent_lines.pop(0)
+                    if not found_url:
+                        m = _NGROK_URL_RE.search(line)
+                        if m:
+                            found_url.append(m.group(1).rstrip("/"))
+                            ready_ev.set()
+            except Exception:
+                pass
+            finally:
+                exited_ev.set()
+
+        reader = threading.Thread(target=_drain_output, name="folderpass-ngrok-reader", daemon=True)
+        reader.start()
+
+        deadline = time.monotonic() + max(2.0, timeout_sec)
+        while not ready_ev.is_set():
+            if cancel_event.is_set():
+                _terminate_process_group(proc)
+                raise RuntimeError("Cancelled")
+            if proc.poll() is not None and exited_ev.is_set() and not ready_ev.is_set():
+                tail = recent_lines[-1] if recent_lines else f"exit code {proc.returncode}"
+                raise RuntimeError(f"ngrok exited early: {tail[:120]}")
+            if time.monotonic() >= deadline:
+                _terminate_process_group(proc)
+                raise RuntimeError(f"Timed out waiting for ngrok URL ({int(timeout_sec)}s)")
+            time.sleep(0.05)
+
+        public_url = found_url[0]
+        host = _extract_host(public_url)
+        if not host:
+            _terminate_process_group(proc)
+            raise RuntimeError(f"Invalid ngrok URL: {public_url}")
+
+        def _stop() -> None:
+            _terminate_process_group(proc)
+
+        def _is_alive() -> bool:
+            return proc.poll() is None
+
+        return TunnelHandle(
+            provider=self.name,
+            public_url=public_url,
+            host=host,
+            stop=_stop,
+            is_alive=_is_alive,
+        )
 
 
 @register_exposure_provider
@@ -159,6 +304,7 @@ class CloudflareQuickTunnelProvider(TunnelProvider):
     name = "cloudflare"
     label = "Cloudflare"
     auth_mode = "header"
+    supports_rotate = True
 
     def _find_binary(self) -> str | None:
         found = shutil.which("cloudflared")
@@ -275,12 +421,13 @@ class LocalLoopbackProvider(TunnelProvider):
 
     When the primary server binds loopback (`127.0.0.1`), activating Local/LAN binds an
     on-demand secondary HTTP listener on the machine's private LAN IPv4 (same port) and
-    closes it immediately upon revoke — zero open LAN ports while OFF.
+    closes it immediately upon stop — zero open LAN ports while OFF.
     """
 
     name = "local"
     label = "Local/LAN"
     auth_mode = "path"
+    supports_rotate = True
 
     def __init__(self) -> None:
         self._lan_listener_factory: Callable[[str, int], tuple[Callable[[], None], Callable[[], bool]]] | None = None
@@ -329,7 +476,6 @@ class LocalLoopbackProvider(TunnelProvider):
                     lan_stop, lan_alive = self._lan_listener_factory(lan_ip, port)
                     expose_host = lan_ip
                 except OSError:
-                    # Fallback cleanly to loopback if the LAN interface cannot bind this port.
                     expose_host = base_host
 
         public_url = f"{scheme}://{expose_host}:{port}"
@@ -365,7 +511,9 @@ class ExposureSnapshot:
     provider: str = "cloudflare"
     label: str = "Cloudflare"
     state: str = "off"  # "off" | "starting" | "active" | "error"
-    auth_mode: str = "header"  # "header" | "path"
+    auth_mode: str = "header"  # "oauth" | "header" | "path"
+    supports_rotate: bool = True
+    autorun: bool = False
     public_url: str = ""
     mcp_url: str = ""
     display_url: str = ""
@@ -373,10 +521,13 @@ class ExposureSnapshot:
     token: str = ""
     error: str = ""
     generation: int = 0
+    auto_copy: bool = True
 
     @property
     def is_active(self) -> bool:
-        return self.state == "active" and bool(self.public_url) and bool(self.token)
+        if self.state != "active" or not self.public_url:
+            return False
+        return True if self.auth_mode == "oauth" else bool(self.token)
 
 
 @dataclass
@@ -390,7 +541,7 @@ class _ExposureSlot:
 
 
 class ExposureManager:
-    """Thread-safe multi-slot controller for on-demand dynamic exposures + isolated RAM-only tokens."""
+    """Thread-safe multi-slot controller for unified ingresses + persistent startup autorun."""
 
     def __init__(
         self,
@@ -398,8 +549,11 @@ class ExposureManager:
         local_url: str,
         oauth_store: OAuthStore,
         audit_logger: AuditLogger | None = None,
+        state_dir: Path | None = None,
         default_provider: str = "cloudflare",
         managed_providers: Sequence[str] | None = None,
+        default_autorun: Sequence[str] = (),
+        ngrok_domain: str = "",
         startup_timeout_sec: float = 25.0,
         provider_factory: Callable[[str], TunnelProvider] | None = None,
         lan_listener_factory: Callable[[str, int], tuple[Callable[[], None], Callable[[], bool]]] | None = None,
@@ -408,7 +562,10 @@ class ExposureManager:
         self._local_url = str(local_url).rstrip("/")
         self._oauth = oauth_store
         self._audit = audit_logger
+        self._state_dir = state_dir
+        self._settings_path = (state_dir / "settings.json") if state_dir is not None else None
         self._default_provider = str(default_provider or "cloudflare").strip().lower()
+        self._ngrok_domain = _normalize_domain(ngrok_domain)
         self._startup_timeout_sec = float(startup_timeout_sec)
         self._provider_factory = provider_factory or get_exposure_provider
         self._lan_listener_factory = lan_listener_factory
@@ -421,32 +578,81 @@ class ExposureManager:
         if managed_providers is not None:
             ordered = [str(p).strip().lower() for p in managed_providers if str(p).strip()]
         else:
-            registered = list_exposure_providers()
-            ordered = []
-            if self._default_provider:
-                ordered.append(self._default_provider)
-            for name in registered:
-                if name not in ordered:
-                    ordered.append(name)
+            ordered = list_exposure_providers()
 
         self._provider_order: list[str] = ordered or [self._default_provider]
+        self._autorun: set[str] = set()
+        self._load_preferences_locked(default_autorun)
+
         for prov_name in self._provider_order:
             self._ensure_slot_locked(prov_name)
 
-    def _resolve_meta(self, provider_name: str) -> tuple[str, str]:
+    def _load_preferences_locked(self, default_autorun: Sequence[str]) -> None:
+        loaded = False
+        if self._settings_path is not None and self._settings_path.is_file():
+            try:
+                raw = json.loads(self._settings_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("autorun"), list):
+                    self._autorun = {
+                        str(item).strip().lower()
+                        for item in raw["autorun"]
+                        if isinstance(item, str) and str(item).strip()
+                    }
+                    loaded = True
+            except (OSError, json.JSONDecodeError):
+                loaded = False
+
+        if not loaded:
+            self._autorun = {
+                str(item).strip().lower()
+                for item in default_autorun
+                if str(item).strip()
+            }
+
+    def _save_preferences_locked(self) -> None:
+        if self._settings_path is None or self._state_dir is None:
+            return
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self._state_dir, 0o700)
+        except OSError:
+            pass
+
+        ordered_auto = [p for p in self._provider_order if p in self._autorun]
+        for extra in sorted(self._autorun):
+            if extra not in ordered_auto:
+                ordered_auto.append(extra)
+        payload = {"autorun": ordered_auto}
+        raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        tmp = self._settings_path.parent / f".settings.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._settings_path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _resolve_meta(self, provider_name: str) -> tuple[str, str, bool]:
         try:
             prov = self._provider_factory(provider_name)
             label = prov.label or provider_name.capitalize()
             auth_mode = getattr(prov, "auth_mode", "header") or "header"
-            return label, auth_mode
+            supports_rotate = bool(getattr(prov, "supports_rotate", True))
+            return label, auth_mode, supports_rotate
         except Exception:
-            return (provider_name.capitalize() or "Tunnel"), "header"
+            return (provider_name.capitalize() or "Tunnel"), "header", True
 
     def _ensure_slot_locked(self, provider_name: str) -> _ExposureSlot:
         key = str(provider_name or self._default_provider).strip().lower()
         slot = self._slots.get(key)
         if slot is None:
-            label, auth_mode = self._resolve_meta(key)
+            label, auth_mode, supports_rotate = self._resolve_meta(key)
             slot = _ExposureSlot(
                 provider=key,
                 snapshot=ExposureSnapshot(
@@ -454,6 +660,8 @@ class ExposureManager:
                     label=label,
                     state="off",
                     auth_mode=auth_mode,
+                    supports_rotate=supports_rotate,
+                    autorun=(key in self._autorun),
                 ),
             )
             self._slots[key] = slot
@@ -465,9 +673,72 @@ class ExposureManager:
         with self._lock:
             self._local_url = str(local_url).rstrip("/")
 
+    def set_ngrok_domain(self, domain: str) -> None:
+        with self._lock:
+            self._ngrok_domain = _normalize_domain(domain)
+
     def providers(self) -> list[str]:
         with self._lock:
             return list(self._provider_order)
+
+    def autorun_providers(self) -> list[str]:
+        with self._lock:
+            return [p for p in self._provider_order if p in self._autorun]
+
+    def is_autorun(self, provider: str) -> bool:
+        key = str(provider or "").strip().lower()
+        with self._lock:
+            return key in self._autorun
+
+    def set_autorun(self, provider: str, enabled: bool) -> ExposureSnapshot:
+        """Persist startup autorun preference for a single exposure provider."""
+        key = str(provider or "").strip().lower()
+        with self._lock:
+            slot = self._ensure_slot_locked(key)
+            if enabled:
+                self._autorun.add(key)
+            else:
+                self._autorun.discard(key)
+            self._save_preferences_locked()
+            cur = slot.snapshot
+            updated = ExposureSnapshot(
+                provider=cur.provider,
+                label=cur.label,
+                state=cur.state,
+                auth_mode=cur.auth_mode,
+                supports_rotate=cur.supports_rotate,
+                autorun=enabled,
+                public_url=cur.public_url,
+                mcp_url=cur.mcp_url,
+                display_url=cur.display_url,
+                host=cur.host,
+                token=cur.token,
+                error=cur.error,
+                generation=cur.generation,
+                auto_copy=cur.auto_copy,
+            )
+            slot.snapshot = updated
+        self._notify(updated, "autorun_changed")
+        return updated
+
+    def toggle_autorun(self, provider: str) -> ExposureSnapshot:
+        key = str(provider or "").strip().lower()
+        return self.set_autorun(key, not self.is_autorun(key))
+
+    def start_autorun(self, *, extra_providers: Sequence[str] = (), wait: bool = False) -> list[ExposureSnapshot]:
+        """Start every provider configured for startup autorun plus optional CLI overrides."""
+        targets: list[str] = []
+        for p in self.autorun_providers():
+            if p not in targets:
+                targets.append(p)
+        for p in extra_providers:
+            key = str(p or "").strip().lower()
+            if key and key not in targets:
+                targets.append(key)
+        results: list[ExposureSnapshot] = []
+        for prov in targets:
+            results.append(self.enable(prov, wait=wait, auto_copy=False))
+        return results
 
     def subscribe(self, callback: Callable[[ExposureSnapshot, str], None]) -> None:
         with self._lock:
@@ -494,6 +765,8 @@ class ExposureManager:
                 label=snap.label,
                 state="error",
                 auth_mode=snap.auth_mode,
+                supports_rotate=snap.supports_rotate,
+                autorun=(snap.provider in self._autorun),
                 error="Tunnel disconnected unexpectedly",
                 generation=snap.generation,
             )
@@ -510,10 +783,16 @@ class ExposureManager:
         with self._lock:
             return [self._refresh_slot_locked(self._ensure_slot_locked(name)) for name in self._provider_order]
 
-    def active_hosts(self) -> set[str]:
+    def active_hosts(self, *, auth_modes: Sequence[str] | None = None) -> set[str]:
+        allowed_modes = set(auth_modes) if auth_modes is not None else {"header", "oauth"}
         hosts: set[str] = set()
         for snap in self.snapshots():
-            if snap.state == "active" and snap.host and snap.auth_mode == "header" and snap.host not in _LOOPBACK_HOSTS:
+            if (
+                snap.state == "active"
+                and snap.host
+                and snap.auth_mode in allowed_modes
+                and snap.host not in _LOOPBACK_HOSTS
+            ):
                 hosts.add(snap.host)
         return hosts
 
@@ -529,8 +808,14 @@ class ExposureManager:
         slot.handle = None
         return old_handle, old_token
 
-    def enable(self, provider: str | None = None, *, wait: bool = False) -> ExposureSnapshot:
-        """Start (or reuse) a dynamic exposure slot and mint its isolated RAM-only token."""
+    def enable(
+        self,
+        provider: str | None = None,
+        *,
+        wait: bool = False,
+        auto_copy: bool = True,
+    ) -> ExposureSnapshot:
+        """Start (or reuse) a dynamic exposure slot and configure its auth."""
         prov_name = str(provider or self._default_provider).strip().lower()
         try:
             prov_obj = self._provider_factory(prov_name)
@@ -539,6 +824,8 @@ class ExposureManager:
                     lan_listener_factory=self._lan_listener_factory,
                     lan_ip_detector=self._lan_ip_detector,
                 )
+            if hasattr(prov_obj, "configure_ngrok"):
+                prov_obj.configure_ngrok(domain=self._ngrok_domain)
         except Exception as exc:
             with self._lock:
                 slot = self._ensure_slot_locked(prov_name)
@@ -547,8 +834,11 @@ class ExposureManager:
                     label=prov_name.capitalize() or "Tunnel",
                     state="error",
                     auth_mode=slot.snapshot.auth_mode,
+                    supports_rotate=slot.snapshot.supports_rotate,
+                    autorun=(prov_name in self._autorun),
                     error=str(exc),
                     generation=slot.generation,
+                    auto_copy=auto_copy,
                 )
                 slot.snapshot = snap
             self._notify(snap, "error")
@@ -556,6 +846,7 @@ class ExposureManager:
 
         label = prov_obj.label or prov_name.capitalize()
         auth_mode = getattr(prov_obj, "auth_mode", "header") or "header"
+        supports_rotate = bool(getattr(prov_obj, "supports_rotate", True))
         old_handle: TunnelHandle | None = None
 
         with self._lock:
@@ -576,12 +867,15 @@ class ExposureManager:
                     label=label,
                     state="starting",
                     auth_mode=auth_mode,
+                    supports_rotate=supports_rotate,
+                    autorun=(prov_name in self._autorun),
                     generation=gen,
+                    auto_copy=auto_copy,
                 )
                 slot.snapshot = snap
                 worker = threading.Thread(
                     target=self._run_start,
-                    args=(prov_name, prov_obj, gen, cancel_ev),
+                    args=(prov_name, prov_obj, gen, cancel_ev, auto_copy),
                     name=f"folderpass-expose-{prov_name}-{gen}",
                     daemon=True,
                 )
@@ -606,9 +900,11 @@ class ExposureManager:
         prov_obj: TunnelProvider,
         gen: int,
         cancel_ev: threading.Event,
+        auto_copy: bool,
     ) -> None:
         label = prov_obj.label or prov_name.capitalize()
         auth_mode = getattr(prov_obj, "auth_mode", "header") or "header"
+        supports_rotate = bool(getattr(prov_obj, "supports_rotate", True))
         try:
             handle = prov_obj.start(
                 self._local_url,
@@ -627,8 +923,11 @@ class ExposureManager:
                         label=label,
                         state="error",
                         auth_mode=auth_mode,
+                        supports_rotate=supports_rotate,
+                        autorun=(prov_name in self._autorun),
                         error=err_msg,
                         generation=gen,
+                        auto_copy=auto_copy,
                     )
                     slot.snapshot = snap
                     slot.cancel_event = None
@@ -653,7 +952,10 @@ class ExposureManager:
                         label=f"exposure:{prov_name}",
                     )
                     mcp_url = f"{handle.public_url}/local/{token}/mcp"
-                    # Local/LAN URL is shown openly (never masked) so it is easy to read from another LAN PC.
+                    display_url = mcp_url
+                elif auth_mode == "oauth":
+                    token = ""
+                    mcp_url = f"{handle.public_url}/mcp"
                     display_url = mcp_url
                 else:
                     token = self._oauth.mint_ephemeral_token(
@@ -671,12 +973,15 @@ class ExposureManager:
                     label=label,
                     state="active",
                     auth_mode=auth_mode,
+                    supports_rotate=supports_rotate,
+                    autorun=(prov_name in self._autorun),
                     public_url=handle.public_url,
                     mcp_url=mcp_url,
                     display_url=display_url,
                     host=handle.host,
                     token=token,
                     generation=gen,
+                    auto_copy=auto_copy,
                 )
                 slot.snapshot = snap_active
 
@@ -701,7 +1006,7 @@ class ExposureManager:
         """Permanently revoke the current URL/token (including saved Local/LAN token) and generate a fresh one."""
         target_provider = str(provider or self._default_provider).strip().lower()
         self.revoke(target_provider, forget_saved=True)
-        return self.enable(target_provider, wait=wait)
+        return self.enable(target_provider, wait=wait, auto_copy=True)
 
     def revoke(self, provider: str | None = None, *, forget_saved: bool = False) -> ExposureSnapshot:
         """Stop an exposure slot and deactivate its active token (preserving saved Local/LAN token unless forget_saved)."""
@@ -710,6 +1015,7 @@ class ExposureManager:
             slot = self._ensure_slot_locked(target_provider)
             prev_label = slot.snapshot.label or self._resolve_meta(target_provider)[0]
             prev_auth_mode = slot.snapshot.auth_mode
+            prev_supports_rotate = slot.snapshot.supports_rotate
             was_live = slot.snapshot.state in ("starting", "active", "error")
             prev_host = slot.snapshot.host
             slot.generation += 1
@@ -722,6 +1028,8 @@ class ExposureManager:
                 label=prev_label,
                 state="off",
                 auth_mode=prev_auth_mode,
+                supports_rotate=prev_supports_rotate,
+                autorun=(target_provider in self._autorun),
                 generation=gen,
             )
             slot.snapshot = snap

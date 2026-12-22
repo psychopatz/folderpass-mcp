@@ -58,9 +58,11 @@ class FolderPassTuiLayoutTests(unittest.TestCase):
         self.assertNotIn("toggle_banner", actions)
 
     def test_click_top_bar_url_and_pin_copy_real_values(self) -> None:
-        self.tui._render_frame(100, 24)
+        frame = _strip_ansi(self.tui._render_frame(100, 24))
+        # Row 1 holds brand + PIN (never cramped with URLs); Row 2 holds dedicated ngrok URL bar
+        self.assertIn("ngrok", frame)
 
-        r_u, c1_u, _c2_u, _ = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[3] == "copy_url")
+        r_u, c1_u, _c2_u, _ = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "copy_url")
         self.tui._handle_click(0, c1_u, r_u, is_press=True)
         self.assertEqual(self.copied[-1], self.public_url + "/mcp")
         self.assertEqual(self.tui._status_msg, "Copied URL")

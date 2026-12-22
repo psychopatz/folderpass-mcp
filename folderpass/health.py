@@ -56,9 +56,10 @@ def classify_ingress(
     peer_ip: str = "",
     request_host: str = "",
     active_cloudflare_hosts: set[str] | frozenset[str] | None = None,
+    active_ngrok_hosts: set[str] | frozenset[str] | None = None,
     local_lan_ip: str = "",
 ) -> IngressIdentity:
-    """Classify an incoming HTTP/MCP request into Web, Cloudflare, Local, or LAN peer."""
+    """Classify an incoming HTTP/MCP request into ngrok/Web, Cloudflare, Local, or LAN peer."""
     clean_ip = _clean_peer_ip(peer_ip)
     norm_host = str(request_host or "").strip().lower()
     if path.startswith("/local/"):
@@ -82,6 +83,14 @@ def classify_ingress(
             channel_id="cloudflare",
             label="Cloudflare",
             kind="cloudflare",
+            peer_ip=clean_ip,
+        )
+
+    if norm_host and active_ngrok_hosts and norm_host in active_ngrok_hosts:
+        return IngressIdentity(
+            channel_id="ngrok",
+            label="ngrok",
+            kind="web",
             peer_ip=clean_ip,
         )
 

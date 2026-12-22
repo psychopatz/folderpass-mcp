@@ -24,11 +24,11 @@ fi
 PIN="${FOLDERPASS_PIN:-$(cat "$PIN_FILE")}"
 
 echo "=========================================="
-echo "  FolderPass MCP + ngrok"
+echo "  FolderPass MCP — Unified LLM Hub"
 if [[ -n "$DOMAIN" ]]; then
-  echo "  MCP URL : https://${DOMAIN}/mcp"
+  echo "  ngrok   : https://${DOMAIN}/mcp (autorun default)"
 else
-  echo "  MCP URL : (dynamic ngrok — see /tmp/folderpass-ngrok.log)"
+  echo "  ngrok   : on-demand in TUI (click +ngrok or [s] Setup)"
 fi
 if [[ "${FOLDERPASS_SHOW_SECRETS:-0}" == "1" ]]; then
   echo "  Auth PIN: ${PIN}"
@@ -38,28 +38,13 @@ fi
 echo "=========================================="
 echo ""
 
-# Start ngrok in background and clean it up on exit
-if [[ -n "$DOMAIN" ]]; then
-  ngrok http --url="${DOMAIN}" "${PORT}" --log=stdout > /tmp/folderpass-ngrok.log 2>&1 &
-else
-  ngrok http "${PORT}" --log=stdout > /tmp/folderpass-ngrok.log 2>&1 &
-fi
-NGROK_PID=$!
-
-cleanup() {
-  echo ""
-  echo "Stopping ngrok (PID $NGROK_PID)..."
-  kill "$NGROK_PID" 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
-
 SERVE_ARGS=(
   --config "$APP_DIR/workspaces.json"
   --port "$PORT"
   --pin "$PIN"
 )
 if [[ -n "$DOMAIN" ]]; then
-  SERVE_ARGS+=(--public-url "https://${DOMAIN}")
+  SERVE_ARGS+=(--ngrok-domain "${DOMAIN}")
 fi
 if [[ -n "${FOLDERPASS_EXTRA_ARGS:-}" ]]; then
   # shellcheck disable=SC2206
@@ -67,4 +52,4 @@ if [[ -n "${FOLDERPASS_EXTRA_ARGS:-}" ]]; then
   SERVE_ARGS+=("${EXTRA_ARR[@]}")
 fi
 
-./bin/folderpass serve "${SERVE_ARGS[@]}"
+exec ./bin/folderpass serve "${SERVE_ARGS[@]}"

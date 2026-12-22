@@ -20,6 +20,7 @@ from folderpass.exposure import (
     CloudflareQuickTunnelProvider,
     ExposureManager,
     LocalLoopbackProvider,
+    NgrokTunnelProvider,
     TunnelHandle,
     TunnelProvider,
     get_exposure_provider,
@@ -76,11 +77,57 @@ class _FakeCloudflareProvider(TunnelProvider):
         )
 
 
-def _fake_factory(cf_provider: _FakeCloudflareProvider):
+class _FakeNgrokProvider(TunnelProvider):
+    name = "ngrok"
+    label = "ngrok"
+    auth_mode = "oauth"
+    supports_rotate = False
+
+    def __init__(self) -> None:
+        self.domain = ""
+        self.stopped: list[str] = []
+        self.alive_map: dict[str, bool] = {}
+
+    def configure_ngrok(self, *, domain: str = "") -> None:
+        self.domain = domain
+
+    def check_available(self) -> tuple[bool, str]:
+        return True, "fake-ngrok"
+
+    def start(
+        self,
+        local_url: str,
+        *,
+        cancel_event: threading.Event,
+        timeout_sec: float = 25.0,
+    ) -> TunnelHandle:
+        host = self.domain or "fake-unit.ngrok-free.dev"
+        url = f"https://{host}"
+        self.alive_map[host] = True
+
+        def _stop() -> None:
+            self.alive_map[host] = False
+            self.stopped.append(host)
+
+        def _is_alive() -> bool:
+            return self.alive_map.get(host, False)
+
+        return TunnelHandle(
+            provider=self.name,
+            public_url=url,
+            host=host,
+            stop=_stop,
+            is_alive=_is_alive,
+        )
+
+
+def _fake_factory(cf_provider: _FakeCloudflareProvider, ngrok_provider: _FakeNgrokProvider | None = None):
     def _factory(name: str) -> TunnelProvider:
         key = name.strip().lower()
         if key == "cloudflare":
             return cf_provider
+        if key == "ngrok" and ngrok_provider is not None:
+            return ngrok_provider
         return get_exposure_provider(key)
 
     return _factory
@@ -89,8 +136,10 @@ def _fake_factory(cf_provider: _FakeCloudflareProvider):
 class ExposureRegistryAndAuthTests(unittest.TestCase):
     def test_cloudflare_and_local_providers_are_self_registered(self) -> None:
         providers = list_exposure_providers()
+        self.assertIn("ngrok", providers)
         self.assertIn("cloudflare", providers)
         self.assertIn("local", providers)
+        self.assertIsInstance(get_exposure_provider("ngrok"), NgrokTunnelProvider)
         self.assertIsInstance(get_exposure_provider("cloudflare"), CloudflareQuickTunnelProvider)
         self.assertIsInstance(get_exposure_provider("local"), LocalLoopbackProvider)
         with self.assertRaises(ValueError):
@@ -219,6 +268,60 @@ class ExposureRegistryAndAuthTests(unittest.TestCase):
                 self.assertEqual(loc4.token, loc3.token)
             finally:
                 mgr.close()
+
+    def test_autorun_preferences_persist_to_settings_json_and_start_ngrok_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            store = OAuthStore(pin="AutoPin123456789", state_dir=state_dir, ephemeral=False)
+            fake_cf = _FakeCloudflareProvider()
+            fake_ng = _FakeNgrokProvider()
+
+            mgr1 = ExposureManager(
+                local_url="http://127.0.0.1:8787",
+                oauth_store=store,
+                state_dir=state_dir,
+                default_autorun=("ngrok",),
+                ngrok_domain="demo-hub.ngrok-free.dev",
+                provider_factory=_fake_factory(fake_cf, fake_ng),
+                lan_listener_factory=lambda _ip, _port: (lambda: None, lambda: True),
+                lan_ip_detector=lambda: "192.168.50.25",
+            )
+            try:
+                self.assertEqual(mgr1.autorun_providers(), ["ngrok"])
+                started = mgr1.start_autorun(wait=True)
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0].provider, "ngrok")
+                self.assertTrue(started[0].is_active)
+                self.assertFalse(started[0].auto_copy)
+                self.assertEqual(started[0].mcp_url, "https://demo-hub.ngrok-free.dev/mcp")
+                self.assertIn("demo-hub.ngrok-free.dev", mgr1.active_hosts())
+
+                # Toggle Local/LAN autorun ON and persist to settings.json
+                mgr1.toggle_autorun("local")
+                settings_file = state_dir / "settings.json"
+                self.assertTrue(settings_file.is_file())
+                self.assertEqual(json.loads(settings_file.read_text(encoding="utf-8"))["autorun"], ["ngrok", "local"])
+            finally:
+                mgr1.close()
+
+            # Simulate restart: loads saved autorun ["ngrok", "local"] from settings.json
+            mgr2 = ExposureManager(
+                local_url="http://127.0.0.1:8787",
+                oauth_store=store,
+                state_dir=state_dir,
+                default_autorun=(),
+                ngrok_domain="demo-hub.ngrok-free.dev",
+                provider_factory=_fake_factory(fake_cf, fake_ng),
+                lan_listener_factory=lambda _ip, _port: (lambda: None, lambda: True),
+                lan_ip_detector=lambda: "192.168.50.25",
+            )
+            try:
+                self.assertEqual(mgr2.autorun_providers(), ["ngrok", "local"])
+                restarted = mgr2.start_autorun(wait=True)
+                self.assertEqual([s.provider for s in restarted], ["ngrok", "local"])
+                self.assertTrue(all(s.is_active for s in restarted))
+            finally:
+                mgr2.close()
 
 
 class MultiIngressExposureServerTests(unittest.TestCase):
@@ -517,18 +620,23 @@ class TuiExposureInteractionTests(unittest.TestCase):
             self.copied.append(text)
             return True, "test-clip"
 
+        self._tmp = tempfile.TemporaryDirectory()
         self.local_base = "http://" + "127.0.0.1:8787"
         self.store = OAuthStore(pin="TuiPin1234567890", ephemeral=True)
         self.fake_cf = _FakeCloudflareProvider()
+        self.fake_ng = _FakeNgrokProvider()
         self.manager = ExposureManager(
             local_url=self.local_base,
             oauth_store=self.store,
-            provider_factory=_fake_factory(self.fake_cf),
+            state_dir=Path(self._tmp.name) / "state",
+            default_autorun=("ngrok",),
+            ngrok_domain="swiss-hub.ngrok-free.dev",
+            provider_factory=_fake_factory(self.fake_cf, self.fake_ng),
             lan_listener_factory=lambda _ip, _port: (lambda: None, lambda: True),
             lan_ip_detector=lambda: "192.168.50.10",
         )
         self.tui = FolderPassTUI(
-            public_url="https://primary.tunnel.example",
+            public_url="",
             pin_hint="TuiPin1234567890",
             workspaces=["home", "folderpass"],
             version="0.1.0",
@@ -540,6 +648,7 @@ class TuiExposureInteractionTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.manager.close()
+        self._tmp.cleanup()
 
     def _wait_active(self, provider: str, expected_token_not: str = "") -> None:
         deadline = time.monotonic() + 3.0
@@ -550,16 +659,26 @@ class TuiExposureInteractionTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"Timed out waiting for {provider} active (current={self.manager.snapshot(provider)})")
 
-    def test_banner_and_header_support_cloudflare_and_local_side_by_side(self) -> None:
-        # Initially both OFF: banner shows Cloudflare & Local/LAN Enable & Copy; Row 1 shows +Cloudflare and +Local/LAN
+    def test_banner_and_header_support_ngrok_cloudflare_local_and_setup_autorun_drawer(self) -> None:
+        # Initially all OFF: Row 1 has FolderPass + PIN + quick pills (ZERO cramped URLs)
         frame_off = _strip_ansi(self.tui._render_frame(120, 26))
+        self.assertIn("ngrok", frame_off)
         self.assertIn("Cloudflare", frame_off)
         self.assertIn("Local/LAN", frame_off)
+        self.assertIn("+ngrok", frame_off)
         self.assertIn("+Cloudflare", frame_off)
         self.assertIn("+Local/LAN", frame_off)
 
-        # Click banner Enable & Copy for Local/LAN
-        loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 1 and h[3] == "expose_enable:local")
+        # Autorun starts ngrok cleanly WITHOUT clobbering the user's clipboard
+        self.manager.start_autorun(wait=True)
+        self.assertEqual(self.copied, [])
+        frame_ng = _strip_ansi(self.tui._render_frame(90, 26))
+        self.assertIn("ngrok", frame_ng)
+        self.assertIn("https://swiss-hub.ngrok-free.dev/mcp", frame_ng)
+        self.assertIn("★", frame_ng)
+
+        # Click banner Enable & Copy for Local/LAN -> lands on Row 3 (under ngrok Row 2)
+        loc_banner_hit = next(h for h in self.tui._action_hitmap if h[0] > 2 and h[3] == "expose_enable:local")
         self.tui._handle_click(0, loc_banner_hit[1], loc_banner_hit[0], is_press=True)
         self._wait_active("local")
 
@@ -567,13 +686,21 @@ class TuiExposureInteractionTests(unittest.TestCase):
         self.assertEqual(self.copied[-1], loc1.mcp_url)
         self.assertIn("192.168.50.10:8787", loc1.mcp_url)
 
-        # Local/LAN row renders FULL visible URL (NOT masked) and omits Key chip
+        # Local/LAN Row 3 renders FULL visible URL + ★/☆ autorun star + ↻ + ✕ (omits Key chip)
         frame_loc = _strip_ansi(self.tui._render_frame(120, 26))
         self.assertIn(loc1.mcp_url, frame_loc)
         self.assertIn(loc1.token, frame_loc)
         self.assertNotIn("••••••••/mcp", frame_loc)
-        row2_actions = {h[3] for h in self.tui._action_hitmap if h[0] == 2}
-        self.assertEqual(row2_actions, {"expose_copy_url:local", "expose_rotate:local", "expose_revoke:local"})
+        row3_actions = {h[3] for h in self.tui._action_hitmap if h[0] == 3}
+        self.assertEqual(
+            row3_actions,
+            {"expose_copy_url:local", "expose_autorun:local", "expose_rotate:local", "expose_revoke:local"},
+        )
+
+        # Toggle autorun star on Local/LAN right from Row 3 -> persists to settings.json
+        star_hit = next(h for h in self.tui._action_hitmap if h[0] == 3 and h[3] == "expose_autorun:local")
+        self.tui._handle_click(0, star_hit[1], star_hit[0], is_press=True)
+        self.assertTrue(self.manager.is_autorun("local"))
 
         # Enable Cloudflare simultaneously via Row 1 +Cloudflare pill
         cf_pill = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[3] == "expose_enable:cloudflare")
@@ -583,41 +710,44 @@ class TuiExposureInteractionTests(unittest.TestCase):
         cf1 = self.manager.snapshot("cloudflare")
         self.assertEqual(self.copied[-1], cf1.mcp_url)
 
-        # Both bars active: Cloudflare on Row 2 (with masked Key chip), Local/LAN on Row 3 (visible URL), event on Row 4
+        # All 3 active: Row 2 ngrok, Row 3 Cloudflare (with Key), Row 4 Local/LAN -> first event lands on Row 5!
         ev = TuiEvent(1, "18:00:00", "Read  ", "\033[36m", "ok", body_lines=["line1"], expanded=False)
         self.tui.push_event(ev)
-        frame_both = _strip_ansi(self.tui._render_frame(120, 26))
-        self.assertIn(cf1.mcp_url, frame_both)
-        self.assertIn("Key: ••••••••", frame_both)
-        self.assertNotIn(cf1.token, frame_both)
-        self.assertIn(loc1.token, frame_both)
-        self.assertIn(4, self.tui._row_hitmap)
-        self.assertIs(self.tui._row_hitmap[4][0], ev)
+        frame_all = _strip_ansi(self.tui._render_frame(120, 26))
+        self.assertIn(cf1.mcp_url, frame_all)
+        self.assertIn("Key: ••••••••", frame_all)
+        self.assertNotIn(cf1.token, frame_all)
+        self.assertIn(loc1.token, frame_all)
+        self.assertIn(5, self.tui._row_hitmap)
+        self.assertIs(self.tui._row_hitmap[5][0], ev)
 
-        # Click Cloudflare Key chip (Row 2) -> copies Cloudflare Bearer token
-        key_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_copy_key:cloudflare")
+        # Press [s] to open Endpoints & Startup Autorun drawer and toggle ngrok autorun OFF
+        self.tui._process_input("s")
+        frame_setup = _strip_ansi(self.tui._render_frame(120, 26))
+        self.assertIn("Endpoints & Startup Autorun", frame_setup)
+        self.assertIn("Auto: ON", frame_setup)
+        ng_auto_drawer = next(h for h in self.tui._action_hitmap if h[0] > 4 and h[3] == "expose_autorun:ngrok")
+        self.tui._handle_click(0, ng_auto_drawer[1], ng_auto_drawer[0], is_press=True)
+        self.assertFalse(self.manager.is_autorun("ngrok"))
+        self.tui._process_input("\033")
+        self.assertFalse(self.tui._show_setup)
+
+        # Click Cloudflare Key chip (Row 3) -> copies Cloudflare Bearer token
+        self.tui._render_frame(120, 26)
+        key_hit = next(h for h in self.tui._action_hitmap if h[0] == 3 and h[3] == "expose_copy_key:cloudflare")
         self.tui._handle_click(0, key_hit[1], key_hit[0], is_press=True)
         self.assertEqual(self.copied[-1], cf1.token)
 
-        # Rotate Local (Row 3) -> generates new token + auto-copies new Local URL
-        rot_loc = next(h for h in self.tui._action_hitmap if h[0] == 3 and h[3] == "expose_rotate:local")
+        # Rotate Local (Row 4) -> generates new token + auto-copies new Local URL
+        rot_loc = next(h for h in self.tui._action_hitmap if h[0] == 4 and h[3] == "expose_rotate:local")
         self.tui._handle_click(0, rot_loc[1], rot_loc[0], is_press=True)
         self._wait_active("local", expected_token_not=loc1.token)
         loc2 = self.manager.snapshot("local")
         self.assertEqual(self.copied[-1], loc2.mcp_url)
 
-        # Revoke Cloudflare (Row 2) -> Local moves up to Row 2, event moves up to Row 3
-        rev_cf = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_revoke:cloudflare")
-        self.tui._handle_click(0, rev_cf[1], rev_cf[0], is_press=True)
-        self.assertEqual(self.manager.snapshot("cloudflare").state, "off")
-        self.assertTrue(self.manager.snapshot("local").is_active)
-        self.tui._render_frame(120, 26)
-        self.assertIn(3, self.tui._row_hitmap)
-
-        # Revoke Local (now Row 2) -> event moves back to Row 2
-        rev_loc = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "expose_revoke:local")
-        self.tui._handle_click(0, rev_loc[1], rev_loc[0], is_press=True)
-        self.assertEqual(self.manager.snapshot("local").state, "off")
+        # Stop all 3 -> event moves cleanly back up to Row 2
+        for prov in ("ngrok", "cloudflare", "local"):
+            self.manager.revoke(prov)
         self.tui._render_frame(120, 26)
         self.assertIn(2, self.tui._row_hitmap)
 

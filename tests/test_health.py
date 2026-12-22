@@ -27,6 +27,15 @@ class HealthPrimitivesTests(unittest.TestCase):
         w = classify_ingress(path="/mcp", peer_ip="127.0.0.1", request_host="primary.tunnel.example", active_cloudflare_hosts=cf_hosts)
         self.assertEqual((w.channel_id, w.label, w.kind), ("web", "Web", "web"))
 
+        ng = classify_ingress(
+            path="/mcp",
+            peer_ip="127.0.0.1",
+            request_host="my-app.ngrok-free.dev",
+            active_cloudflare_hosts=cf_hosts,
+            active_ngrok_hosts={"my-app.ngrok-free.dev"},
+        )
+        self.assertEqual((ng.channel_id, ng.label, ng.kind), ("ngrok", "ngrok", "web"))
+
         cf = classify_ingress(path="/mcp", peer_ip="127.0.0.1", request_host="random-demo.tunnel.example", active_cloudflare_hosts=cf_hosts)
         self.assertEqual((cf.channel_id, cf.label, cf.kind), ("cloudflare", "Cloudflare", "cloudflare"))
 
@@ -252,10 +261,10 @@ class CleanFeedAndFooterIntegrationTests(unittest.TestCase):
         self.tui._process_input("\033")
         self.assertFalse(self.tui._show_health)
 
-        # 6) Narrow terminal visually strips https:// on Row 1 while click-to-copy copies full https:// URL
+        # 6) Narrow terminal visually strips https:// on dedicated Row 2 URL bar while click-to-copy copies full https:// URL
         frame_narrow = _strip_ansi(self.tui._render_frame(74, 24))
         self.assertIn("very-long-tunnel", frame_narrow)
-        url_hit = next(h for h in self.tui._action_hitmap if h[0] == 1 and h[3] == "copy_url")
+        url_hit = next(h for h in self.tui._action_hitmap if h[0] == 2 and h[3] == "copy_url")
         self.tui._handle_click(0, url_hit[1], url_hit[0], is_press=True)
         self.assertEqual(self.copied[-1], "https://very-long-tunnel-subdomain-name.tunnel.example/mcp")
 

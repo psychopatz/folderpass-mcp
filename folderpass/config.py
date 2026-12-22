@@ -70,6 +70,7 @@ class ServerSettings:
     port: int = DEFAULT_PORT
     pin: str = ""
     public_url: str = ""
+    ngrok_domain: str = ""
     state_dir: Path = field(default_factory=lambda: Path.home() / ".local" / "state" / "folderpass")
     allow_unsafe: bool = False
     allow_sudo: bool = False
@@ -118,6 +119,21 @@ def resolve_public_url(cli_url: str | None = None) -> str:
     ):
         if candidate and candidate.strip():
             return candidate.strip().rstrip("/")
+    return ""
+
+
+def resolve_ngrok_domain(cli_domain: str | None = None) -> str:
+    """Resolve optional static ngrok domain from CLI flag or environment."""
+    for candidate in (
+        cli_domain,
+        os.environ.get("FOLDERPASS_NGROK_DOMAIN"),
+        os.environ.get("NGROK_DOMAIN"),
+    ):
+        if candidate and candidate.strip():
+            val = candidate.strip()
+            if "://" in val:
+                val = val.split("://", 1)[1]
+            return val.split("/", 1)[0].strip().lower()
     return ""
 
 
